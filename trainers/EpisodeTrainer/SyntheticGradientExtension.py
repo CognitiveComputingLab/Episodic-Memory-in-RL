@@ -28,5 +28,10 @@ class SyntheticGradientExtension(TrainingExtension):
     def log_step(self, trainer):
         from trainers.EpisodeTrainer import EpisodeSyntheticGradientTrainer
         if isinstance(trainer, EpisodeSyntheticGradientTrainer):
-            return {'train/sg_loss': trainer.sg_loss}
+            return {
+                'train/sg_loss': trainer.sg_loss,
+                'train/sg_hat': trainer.sg_hat,
+                'train/sg_target': trainer.target,
+                'train/state_in': trainer.state_in
+                }
         raise RuntimeError("Synethics gradient extension used on a non-sg trainer")

@@ -13,6 +13,9 @@ class EpisodeSyntheticGradientTrainer(EpisodeTrainer):
         super().__init__(train_config, [SyntheticGradientExtension()])
         self.detach_every = train_config.detach_every
         self.sg_loss = 0
+        self.sg_hat = 0
+        self.target = 0
+        self.state_in = 0
 
     def iter(self) -> float:
         s, a, r, t, m = tuple(t.to(self.device, non_blocking=True) for t in next(self.iter_data))
@@ -29,6 +32,9 @@ class EpisodeSyntheticGradientTrainer(EpisodeTrainer):
         n_total = m.sum()
         main_loss = torch.zeros((), device=self.device)
         self.sg_loss = 0
+        self.sg_hat = 0
+        self.target = 0
+        self.state_in = 0
 
         self.optimization.zero_grad()
 
@@ -55,19 +61,24 @@ class EpisodeSyntheticGradientTrainer(EpisodeTrainer):
             if m_w.sum() == 0:                              # fully padded window: model.loss would be 0/0
                 continue
             loss_w = self.model.loss(a[:, lo:hi], torch.cat(preds, dim=1), m_w) * (m_w.sum() / n_total)
-            
+            main_loss += float(loss_w.item())
 
             if not is_last_window:                          # add predicted future loss at end of window
                 for module in sg_modules:
                     loss_w = loss_w + module.future_loss()
-            main_loss += loss_w.detach()
             self.optimization.backward(loss_w)              # frees this window's graph
             
 
-            
-            sg_loss = sum(module.sg_loss(mse_loss) for module in sg_modules)                                   # train future loss predictor
+            #sg_loss = sum(module.sg_loss(mse_loss) for module in sg_modules)
+            sg_loss = torch.zeros((), device=self.device)
+            for module in sg_modules:
+                loss, sg_hat, target, state_in = module.sg_loss(mse_loss)
+                sg_loss += loss
+                self.sg_hat += float(sg_hat.abs().sum().item())
+                self.target += float(target.abs().sum().item())
+                self.state_in += float(state_in.item())
 
-            self.optimization.backward(sg_loss)
+            self.optimization.backward(sg_loss)     # train future loss predictor
 
             self.sg_loss += float(sg_loss.item())
 

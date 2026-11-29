@@ -53,6 +53,7 @@ class SG_Block(nn.Module, Cacheful):
 
         self.tracked_states = []
         self.sg_scale = 1
+        self.register_buffer("g_scale", torch.zeros(()))
 
         # Take whole memory module as input
         assert isinstance(self.mem, FlattenableState)
@@ -99,7 +100,7 @@ class SG_Block(nn.Module, Cacheful):
             to_store = self.cache
         else:
             to_store = x
-
+    
         # Write
         self.token_counter += t
         if self.token_counter == self.context_len:           # Only need to write at the end of a chunk as attention handles intra-chunk info
@@ -132,7 +133,7 @@ class SG_Block(nn.Module, Cacheful):
 
     def future_loss(self):
         flat_state = self.mem.flat_state()
-        ghat = self.grads_pred(flat_state.detach())      # synthetic grad
+        ghat = self.grads_pred(flat_state.detach()) * self.g_scale      # synthetic grad
         return self.sg_scale * (flat_state * ghat.detach()).sum()
 
     def sg_loss(self, loss_fn: Callable[[Tensor, Tensor], Tensor]):
@@ -142,12 +143,13 @@ class SG_Block(nn.Module, Cacheful):
                     (t.grad if t.grad is not None else torch.zeros_like(t)).flatten(1) for t in leaves
                 ], dim=1) for leaves in self.tracked_states], dim=0)
 
-        pred = self.grads_pred(state_in.detach())
+        with torch.no_grad():
+            rms = target.pow(2).mean().sqrt().clamp(min=1e-12)
+            if self.g_scale == 0:
+                self.g_scale.copy_(rms)                           # first call
+            else:
+                self.g_scale.mul_(0.99).add_(0.01 * rms)
+
+        pred: Tensor = self.grads_pred(state_in.detach())
         self.tracked_states = []
-        return loss_fn(pred, target)
-        
-        
-
-
-
-
+        return loss_fn(pred, target / self.g_scale), pred * self.g_scale, target, state_in.detach().abs().mean()

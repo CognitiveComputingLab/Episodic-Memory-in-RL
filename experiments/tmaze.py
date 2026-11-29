@@ -49,7 +49,7 @@ def run(id: int):
         possible_instructions=2,
         min_corridor_len=6,    # 6
         max_corridor_len=7,    # 7
-        episodes=64,            # 1000
+        episodes=1000,            # 1000
         clip=None,
         encoding="onehot_repeat",
         instruction_every=1
