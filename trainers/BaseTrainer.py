@@ -1,7 +1,10 @@
 from abc import ABC, abstractmethod
 import os
-from typing import Generic, TypeVar
+import random
+import shutil
+from typing import Any, Generic, TypeVar
 
+import numpy as np
 import torch
 from torch import Tensor
 from torch.utils.data import DataLoader
@@ -18,14 +21,25 @@ from trainers.TrainingContracts import OptimizationPolicy, TrainingExtension
 
 T = TypeVar('T', bound=TrainConfig)
 
+CHECKPOINT_FORMAT = "episodic-memory-in-rl-v1"
+
 class BaseTrainer(ABC, Generic[T]):
     
     def __init__(
             self,
+            model: BaseModel,
+            model_config: ModelConfig,
+            env_config: EnvConfig,
+            dataset_config: DatasetConfig,
             train_config: T,
             extensions: tuple[TrainingExtension, ...] = ()) -> None:
         super().__init__()
+        self.model = model
+        self.model_config = model_config
+        self.env_config = env_config
+        self.dataset_config = dataset_config
         self.train_config: T = train_config
+
         self.training_extensions: list[TrainingExtension] = []
         for extension in extensions:
             self.add_training_extension(extension)
@@ -45,11 +59,17 @@ class BaseTrainer(ABC, Generic[T]):
             if not os.path.isdir(self.train_config.checkpoint_path):
                 os.makedirs(self.train_config.checkpoint_path, exist_ok=True)
 
+        checkpoint = None
+        if self.train_config.resume_from is not None:
+            tqdm.write(f"Resuming from {self.train_config.resume_from}...")
+            checkpoint = self._read_checkpoint(self.train_config.resume_from)
+        self.start_batch = checkpoint["batch"] + 1 if checkpoint is not None else 0
+
         tqdm.write("Loading data...")
         data_source = self.env_config.get_datasource()
         dataset = self.dataset_config.get_dataset(data_source, self.env_config.reward_scaling)
         data_generator = torch.Generator()
-        data_generator.manual_seed(self.train_config.seed)
+        data_generator.manual_seed(self._data_seed())
         dataloader = DataLoader(
             dataset=dataset,
             batch_size=self.train_config.batch_size,
@@ -74,28 +94,10 @@ class BaseTrainer(ABC, Generic[T]):
         self.optim = torch.optim.AdamW(self.model.parameters(), lr=self.train_config.lr)
         self.optimization = OptimizationPolicy(self.optim, self.train_config.grad_clip)
 
-        start_batch = 0
         resume_from = None
-        if self.train_config.resume_from is not None:
-            tqdm.write(f"Resuming from {self.train_config.resume_from}...")
-            checkpoint = torch.load(self.train_config.resume_from, map_location=self.device)
-            format_version = checkpoint.get("runtime_state_format")
-            if format_version not in (None, "episodic-memory-in-rl-v1"):
-                raise ValueError(
-                    f"Incompatible runtime-state format: {format_version!r}"
-                )
-            self.model.load_state_dict(checkpoint["model_state"])
-            self.optim.load_state_dict(checkpoint["optim_state"])
-            if "runtime_state" in checkpoint:
-                self.model.set_states(checkpoint["runtime_state"])
-            extension_state = checkpoint.get("extension_state", {})
-            for extension in self.training_extensions:
-                name = type(extension).__name__
-                if name in extension_state:
-                    extension.restore_checkpoint(extension_state[name])
-            start_batch = checkpoint["batch"] + 1
-            #resume_from = f"{checkpoint["wandb_id"]}?_step={start_batch}"      # Email wandb to enable
-        self.start_batch = start_batch
+        if checkpoint is not None:
+            self._apply_checkpoint(checkpoint)
+            #resume_from = f"{checkpoint["wandb_id"]}?_step={self.start_batch}"      # Email wandb to enable
 
         tqdm.write("Initialising wandb...")
         wandb.init(
@@ -112,28 +114,108 @@ class BaseTrainer(ABC, Generic[T]):
             resume_from=resume_from
         )
 
-    
-    def train(
-            self, 
-            model: BaseModel,
-            model_config: ModelConfig,
-            env_config: EnvConfig,
-            dataset_config: DatasetConfig):
+        # Last, so nothing in setup consumes the restored random streams
+        if checkpoint is not None:
+            if "rng_state" in checkpoint:
+                self._set_rng_state(checkpoint["rng_state"])
+            else:
+                tqdm.write("Warning: checkpoint has no RNG state; resumed run will not match an uninterrupted one.")
 
-        self.model = model
-        self.model_config = model_config
-        self.env_config = env_config
-        self.dataset_config = dataset_config
-        train_config = self.train_config
-        self.device = train_config.device
+    
+    def _data_seed(self) -> int:
+        """Seed for the dataloader. A resumed run gets a fresh, deterministic stream rather than
+        replaying the batches the original run saw from the start."""
+        if self.start_batch == 0:
+            return self.train_config.seed
+        return (self.train_config.seed * 1_000_003 + self.start_batch) % (2**63)
+
+    def _read_checkpoint(self, path: str) -> dict[str, Any]:
+        # weights_only=False: the checkpoint is our own file and holds RNG state (numpy arrays) and config dicts
+        checkpoint = torch.load(path, map_location=self.train_config.device, weights_only=False)
+        format_version = checkpoint.get("runtime_state_format")
+        if format_version not in (None, CHECKPOINT_FORMAT):
+            raise ValueError(f"Incompatible runtime-state format: {format_version!r}")
+        if "extension_state" in checkpoint:
+            saved, current = set(checkpoint["extension_state"]), {type(e).__name__ for e in self.training_extensions}
+            if saved != current:
+                raise ValueError(
+                    f"Checkpoint/trainer extension mismatch -- only in checkpoint: {saved - current}, "
+                    f"only in trainer: {current - saved}"
+                )
+        else:
+            tqdm.write("Warning: checkpoint has no extension state; extensions start fresh.")
+        return checkpoint
+
+    def _apply_checkpoint(self, checkpoint: dict[str, Any]) -> None:
+        self.model.load_state_dict(checkpoint["model_state"])
+        self.optim.load_state_dict(checkpoint["optim_state"])
+        if "runtime_state" in checkpoint:
+            self.model.set_states(checkpoint["runtime_state"])
+        extension_state = checkpoint.get("extension_state", {})
+        for extension in self.training_extensions:
+            name = type(extension).__name__
+            if name in extension_state:
+                extension.restore_checkpoint(extension_state[name])
+
+    @staticmethod
+    def _get_rng_state() -> dict[str, Any]:
+        return {
+            "python": random.getstate(),
+            "numpy": np.random.get_state(),
+            "torch": torch.get_rng_state(),
+            "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+        }
+
+    @staticmethod
+    def _set_rng_state(state: dict[str, Any]) -> None:
+        random.setstate(state["python"])
+        np.random.set_state(state["numpy"])
+        torch.set_rng_state(state["torch"].cpu())
+        cuda = state.get("cuda")
+        if cuda is not None and torch.cuda.is_available() and len(cuda) == torch.cuda.device_count():
+            torch.cuda.set_rng_state_all([s.cpu() for s in cuda])
+
+    def _save_checkpoint(self, batch: int) -> None:
+        assert wandb.run is not None
+        checkpoint = {
+            "batch": batch,
+            "model_state": self.model.state_dict(),
+            "optim_state": self.optim.state_dict(),
+            "wandb_id": wandb.run.id,
+            "runtime_state": self.model.get_states(),
+            "runtime_state_format": CHECKPOINT_FORMAT,
+            "extension_state": {
+                type(extension).__name__: extension.checkpoint_state()
+                for extension in self.training_extensions
+            },
+            "rng_state": self._get_rng_state(),
+            "seed": self.train_config.seed,
+            "config": {
+                "model": self.model_config.__dict__,
+                "env": self.env_config.__dict__,
+                "train": self.train_config.__dict__,
+                "dataset": self.dataset_config.__dict__,
+            },
+        }
+        directory = self.train_config.checkpoint_path
+        assert directory is not None
+        numbered = os.path.join(directory, f"checkpoint_{batch}.pt")
+        latest = os.path.join(directory, "checkpoint_latest.pt")
+        # Write to a temp file then rename, so an interrupted save never corrupts an existing checkpoint
+        torch.save(checkpoint, numbered + ".tmp")
+        os.replace(numbered + ".tmp", numbered)
+        shutil.copyfile(numbered, latest + ".tmp")
+        os.replace(latest + ".tmp", latest)
+
+    def train(self):
 
         self._init_training()
 
         tqdm.write("Training...")
-        with tqdm(range(self.start_batch, train_config.batches), 
+        with tqdm(range(self.start_batch, self.train_config.batches), 
                   unit="batch",
                   initial=self.start_batch,
-                  total=train_config.batches) as pbar:
+                  total=self.train_config.batches) as pbar:
             for i in pbar:
                 for extension in self.training_extensions:
                     extension.before_batch(self)
@@ -150,12 +232,12 @@ class BaseTrainer(ABC, Generic[T]):
                         step_log.update(log)
                 wandb.log(step_log, step=i)
 
-                if i % train_config.eval_every == 0:
-                    state = model.get_states()
+                if i % self.train_config.eval_every == 0:
+                    state = self.model.get_states()
                     
                     returns = [
-                        model.sample(self.eval_env, train_config.target_return)
-                        for _ in range(train_config.eval_eps)
+                        self.model.sample(self.eval_env, self.train_config.target_return)
+                        for _ in range(self.train_config.eval_eps)
                     ]
                     mean_return = sum(returns) / len(returns)
 
@@ -166,34 +248,14 @@ class BaseTrainer(ABC, Generic[T]):
                         "eval/min_return": min(returns),
                     }, step=i)
 
-                    model.set_states(state)
+                    self.model.set_states(state)
 
-                if i % train_config.checkpoint_every == 0 and train_config.checkpoint_path is not None:
-                    assert wandb.run != None
-                    checkpoint = {
-                        "batch": i,
-                        "model_state": model.state_dict(),
-                        "optim_state": self.optim.state_dict(),
-                        "wandb_id": wandb.run.id,
-                        "runtime_state": model.get_states(),
-                        "runtime_state_format": "episodic-memory-in-rl-v1",
-                        "extension_state": {
-                            type(extension).__name__: extension.checkpoint_state()
-                            for extension in self.training_extensions
-                        },
-                        "seed": train_config.seed,
-                        "config": {
-                            "model": model_config.__dict__,
-                            "env": env_config.__dict__,
-                            "train": train_config.__dict__,
-                            "dataset": dataset_config.__dict__,
-                        },
-                    }
-                    torch.save(checkpoint, os.path.join(train_config.checkpoint_path, "checkpoint_" + str(i) + ".pt"))
-                    torch.save(checkpoint, os.path.join(train_config.checkpoint_path, "checkpoint_latest.pt"))
+                if self.train_config.checkpoint_path is not None and (
+                        i % self.train_config.checkpoint_every == 0 or i == self.train_config.batches - 1):
+                    self._save_checkpoint(i)
 
         wandb.finish()
-        return model
+        return self.model
 
     @abstractmethod
     def iter(self) -> float:

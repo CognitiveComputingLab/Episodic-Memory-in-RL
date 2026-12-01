@@ -2,6 +2,9 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
+from configs import DatasetConfig, EnvConfig, ModelConfig
+from models import BaseModel
+
 if TYPE_CHECKING:
     from trainers import BaseTrainer
 
@@ -30,5 +33,5 @@ class TrainConfig(ABC):
     resume_from: Optional[str]
 
     @abstractmethod
-    def get_trainer(self) -> "BaseTrainer":
+    def get_trainer(self, model: BaseModel, model_config: ModelConfig, env_config: EnvConfig, dataset_config: DatasetConfig) -> "BaseTrainer":
         pass

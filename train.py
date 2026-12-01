@@ -20,6 +20,4 @@ def train(config: RunConfig):
         torch._dynamo.config.allow_unspec_int_on_nn_module = True
         model.compile()
 
-    return train_config.get_trainer().train(
-        model, model_config, env_config, dataset_config
-    )
+    return train_config.get_trainer(model, model_config, env_config, dataset_config).train()

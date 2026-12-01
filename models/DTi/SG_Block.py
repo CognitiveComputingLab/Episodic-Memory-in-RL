@@ -53,21 +53,8 @@ class SG_Block(nn.Module, Cacheful):
 
         self.tracked_states = []
         self.sg_scale = 1
+        self.g_scale: Tensor
         self.register_buffer("g_scale", torch.zeros(()))
-
-        # Take whole memory module as input
-        assert isinstance(self.mem, FlattenableState)
-        assert isinstance(self.mem, TrackableState) 
-        p = self.mem.flat_size()
-        self.grads_pred: nn.Module = nn.Sequential(
-            nn.Linear(p, 8),
-            nn.GELU(),
-            nn.Linear(8,p)
-        )
-        # init last layer of grad predictor as 0s
-        nn.init.zeros_(self.grads_pred[-1].weight)
-        nn.init.zeros_(self.grads_pred[-1].bias)
-
 
     def read(self, x: Tensor):
         q = self.q_proj(x)
@@ -126,30 +113,9 @@ class SG_Block(nn.Module, Cacheful):
         super().enable_cache(use_cache)
 
 
+    def flat_state(self) -> Tensor:
+        #Current memory state as a [batch, flat_size] tensor that keeps its graph.
+        return self.mem.flat_state()
 
     def track_state(self):
-        tensors = self.mem.track_state()    # list of tensors
-        self.tracked_states.append(tensors)
-
-    def future_loss(self):
-        flat_state = self.mem.flat_state()
-        ghat = self.grads_pred(flat_state.detach()) * self.g_scale      # synthetic grad
-        return self.sg_scale * (flat_state * ghat.detach()).sum()
-
-    def sg_loss(self, loss_fn: Callable[[Tensor, Tensor], Tensor]):
-
-        state_in = torch.cat([torch.cat([v.flatten(1) for v in leaves], dim=1) for leaves in self.tracked_states], dim=0)
-        target = torch.cat([torch.cat([
-                    (t.grad if t.grad is not None else torch.zeros_like(t)).flatten(1) for t in leaves
-                ], dim=1) for leaves in self.tracked_states], dim=0)
-
-        with torch.no_grad():
-            rms = target.pow(2).mean().sqrt().clamp(min=1e-12)
-            if self.g_scale == 0:
-                self.g_scale.copy_(rms)                           # first call
-            else:
-                self.g_scale.mul_(0.99).add_(0.01 * rms)
-
-        pred: Tensor = self.grads_pred(state_in.detach())
-        self.tracked_states = []
-        return loss_fn(pred, target / self.g_scale), pred * self.g_scale, target, state_in.detach().abs().mean()
+        return self.mem.track_state()    # list of tensors

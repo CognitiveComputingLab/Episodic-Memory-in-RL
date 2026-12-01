@@ -47,16 +47,16 @@ def run(id: int):
         min_instructions=1,
         max_instructions=2,
         possible_instructions=2,
-        min_corridor_len=6,    # 6
-        max_corridor_len=7,    # 7
-        episodes=1000,            # 1000
+        min_corridor_len=11,    # 6
+        max_corridor_len=12,    # 7
+        episodes=64,            # 1000
         clip=None,
         encoding="onehot_repeat",
         instruction_every=1
     )
 
     train_config = EpisodeTrainConfig(
-        detach_every=1,
+        detach_every=2,
         lr=1e-4,
         batches=2000,
         batch_size=64,

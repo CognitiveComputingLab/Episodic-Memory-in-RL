@@ -1,9 +1,12 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Iterable, Mapping, Optional
+from typing import TYPE_CHECKING, Iterable, Mapping, Optional
 
 import torch
 from torch import Tensor
+
+if TYPE_CHECKING:
+    from trainers.BaseTrainer import BaseTrainer
 
 
 @dataclass(frozen=True)
@@ -50,17 +53,29 @@ class TrainingExtension(ABC):
         pass
 
     @abstractmethod
+    def before_chunk(self, trainer: "BaseTrainer") -> None:
+        pass
+
+    @abstractmethod
+    def modify_loss(self, trainer: "BaseTrainer", loss: Tensor, is_episode_end: bool) -> Tensor:
+        pass
+
+    @abstractmethod
+    def post_backward(self, trainer: "BaseTrainer") -> None:
+        pass
+
+
+    @abstractmethod
     def after_batch(self, trainer: "BaseTrainer", primary_loss: float) -> None:
         pass
 
-    def log_step(self, trainer: "BaseTrainer") -> Optional[dict[str, Tensor]]:
+    def log_step(self, trainer: "BaseTrainer") -> Optional[dict[str, float]]:
         return None
 
-    @abstractmethod
     def checkpoint_state(self) -> dict[str, object]:
-        pass
+        """Everything needed to resume this extension. Stateless extensions need not override."""
+        return {}
 
-    @abstractmethod
     def restore_checkpoint(self, state: dict[str, object]) -> None:
         pass
 
