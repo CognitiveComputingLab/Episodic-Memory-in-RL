@@ -25,8 +25,10 @@ class SG_Predictor(nn.Module):
         nn.init.zeros_(last_layer.bias)
 
     def forward(self, state):
-        x = F.rms_norm(state, state.shape[-1:])        # input scale can't grow with ||h||
-        return 5 * torch.tanh(self.mlp(x) / 5)
+        # No per-sample input normalisation: a scale-invariant predictor makes the surrogate
+        # <h, ghat(h/||h||)> linear in ||h||, so whenever ghat leans against h the model can lower
+        # it without bound by growing the memory state (retention/momentum gates -> 1, then divergence).
+        return 5 * torch.tanh(self.mlp(state) / 5)
 
 class SG_ModuleManager(nn.Module):
 
@@ -73,7 +75,9 @@ class SG_ModuleManager(nn.Module):
 
         pred: Tensor = self.predictor(state_in.detach())
         self.tracked = []
-        return F.huber_loss(pred, target / self.g_scale), pred, target / self.g_scale, state_in.detach().abs().mean(), self.g_scale
+        # MSE, not Huber: the synthetic gradient must estimate the conditional *mean* gradient.
+        # Huber regresses towards a median on heavy-tailed targets, biasing/shrinking the large components.
+        return F.mse_loss(pred, target / self.g_scale), pred, target / self.g_scale, state_in.detach().abs().mean(), self.g_scale
 
 
 
