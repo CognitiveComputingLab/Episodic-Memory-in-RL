@@ -1,7 +1,6 @@
 import torch.nn as nn
 
 from models.DTi import MAL_Block
-from models.DTi.SG_Block import SG_Block
 from models.DTi.Config import register_layout
 from models.TBD import TBD_Block
 from models.modules.TTT import titans_mlp
@@ -80,13 +79,13 @@ def sg_blocks(
             e_dim=embed_dim,
             heads=heads
             ) if i not in titan_layers else
-        SG_Block(
+        MAL_Block(
             context_len=context_len * 3,
             e_dim=embed_dim,
             heads=heads,
             num_persistent=num_persistent,
             mini_batch_len=memory_update_interval,
-            mem_module=titans_mlp(ff_mult=4)
+            mem_module=titans_mlp(ff_mult=4, sg_track=True),
             )
         for i in range(layers)
     ])

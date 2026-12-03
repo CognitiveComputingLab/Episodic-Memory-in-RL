@@ -232,12 +232,16 @@ class BaseTrainer(ABC, Generic[T]):
                         step_log.update(log)
                 wandb.log(step_log, step=i)
 
+                paused = False      # eval/checkpointing should not count towards the training batch/s rate
+
                 if i % self.train_config.eval_every == 0:
+                    paused = True
                     state = self.model.get_states()
-                    
+
                     returns = [
                         self.model.sample(self.eval_env, self.train_config.target_return)
-                        for _ in range(self.train_config.eval_eps)
+                        for _ in tqdm(range(self.train_config.eval_eps), desc="Eval", unit="ep",
+                                      position=1, leave=False)
                     ]
                     mean_return = sum(returns) / len(returns)
 
@@ -252,7 +256,11 @@ class BaseTrainer(ABC, Generic[T]):
 
                 if self.train_config.checkpoint_path is not None and (
                         i % self.train_config.checkpoint_every == 0 or i == self.train_config.batches - 1):
+                    paused = True
                     self._save_checkpoint(i)
+
+                if paused:
+                    pbar.unpause()  # restart tqdm's timer so the pause isn't averaged into the rate/elapsed
 
         wandb.finish()
         return self.model

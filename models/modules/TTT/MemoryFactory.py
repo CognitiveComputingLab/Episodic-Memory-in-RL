@@ -12,7 +12,7 @@ MemoryFactory = Callable[[int], MemoryModule]
 def ttt_mlp(ff_mult: int) -> MemoryFactory:
     def get_module(m_dim: int):
         return TTT_Memory(
-            lr=1,
+            lr=0.5,
             memoryModule=nn.Sequential(
                 nn.Linear(m_dim, m_dim*ff_mult),
                 nn.GELU(),
@@ -20,11 +20,12 @@ def ttt_mlp(ff_mult: int) -> MemoryFactory:
         ))
     return get_module
 
-def titans_mlp(ff_mult: int) -> MemoryFactory:
+def titans_mlp(ff_mult: int, sg_track: bool = False) -> MemoryFactory:
     def get_module(m_dim: int):
         return TitansMemory(
             e_dim=m_dim,
-            lr=1,
+            lr=0.5,
+            sg_track = sg_track,
             memoryModule=nn.Sequential(
                 nn.Linear(m_dim, m_dim*ff_mult),
                 nn.GELU(),

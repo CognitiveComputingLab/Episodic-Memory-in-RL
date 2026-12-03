@@ -58,7 +58,7 @@ def run(id: int):
     train_config = EpisodeTrainConfig(
         detach_every=2,
         lr=1e-4,
-        batches=2000,
+        batches=3000,
         batch_size=64,
         seed=id,
         eval_seed=42,

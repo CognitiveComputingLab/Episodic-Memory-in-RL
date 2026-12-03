@@ -25,7 +25,6 @@ class EpisodeTrainer(BaseTrainer[EpisodeTrainConfig]):
         for i, window in enumerate(windows):
             is_episode_end = i == len(windows) - 1
 
-            self.model.detach_states()                     # truncation point (as before, incl. step 0)
             preds = []
             for step in window:
                 for extension in self.training_extensions:
@@ -49,6 +48,7 @@ class EpisodeTrainer(BaseTrainer[EpisodeTrainConfig]):
             for extension in self.training_extensions: 
                 extension.post_backward(self)
 
+            self.model.detach_states()      # detach at the end of a window. Placed here so W_0 can be learn
             
 
         return self.optimization.apply(self.model.parameters(), total_loss)

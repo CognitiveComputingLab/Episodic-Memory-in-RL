@@ -5,16 +5,19 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch import Tensor
 
-from models.DTi import SG_Block
-from models.modules.TTT import FlattenableState, TrackableState
+from models.modules.TTT import FlattenableState, SG_Trackable
 from trainers.BaseTrainer import BaseTrainer
 from trainers.TrainingContracts import TrainingExtension
 
 
-class SG_Predictor(nn.Module):
+class FullStatePredictor(nn.Module):
 
-    def __init__(self, p:int, *args, **kwargs) -> None:
+    def __init__(self, trackable: SG_Trackable, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
+
+        assert isinstance(trackable, FlattenableState)
+        p = trackable.flat_size()
+
         last_layer = nn.Linear(32,p)
         self.mlp = nn.Sequential(
             nn.Linear(p, 32),
@@ -32,49 +35,41 @@ class SG_Predictor(nn.Module):
 
 class SG_ModuleManager(nn.Module):
 
-    def __init__(self, sg_module: SG_Block, *args, **kwargs) -> None:
+    def __init__(self, tracked: SG_Trackable, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
 
-        self.sg_module = sg_module
-
-        # to change
-        state = sg_module.mem
-        assert isinstance(state, FlattenableState)
-        assert isinstance(state, TrackableState) 
-        p = state.flat_size()
-
-        self.predictor = SG_Predictor(p)
+        # This needs to change
+        self.tracked = tracked
+        self.copies: List[list[Tensor]] = []
+         
+        self.predictor = FullStatePredictor(tracked)
 
         self.sg_scale = 1
         self.g_scale: Tensor
         self.register_buffer("g_scale", torch.zeros(()))     # EMA of target gradient RMS; predictor is trained against target / g_scale
-        self.tracked: List[list[Tensor]] = []
 
     def track_state(self) -> None:
-        self.tracked.append(self.sg_module.track_state())
+        self.copies.append(self.tracked.get_trackable())
 
     def future_loss(self) -> Tensor:
-        state = self.sg_module.flat_state()
+        state = cast(FlattenableState, self.tracked).flat_state()                 # This needs to change
         with torch.no_grad():
             ghat = self.predictor(state) * self.g_scale      # synthetic grad
         return self.sg_scale * (state * ghat.detach()).sum()
 
     def predictor_loss(self):
-        state_in = torch.cat([torch.cat([v.flatten(1) for v in leaves], dim=1) for leaves in self.tracked], dim=0)
+        state_in = torch.cat([torch.cat([v.flatten(1) for v in leaves], dim=1) for leaves in self.copies], dim=0)
         target = torch.cat([torch.cat([
                     (t.grad if t.grad is not None else torch.zeros_like(t)).flatten(1) for t in leaves
-                ], dim=1) for leaves in self.tracked], dim=0)
+                ], dim=1) for leaves in self.copies], dim=0)
 
         with torch.no_grad():
             rms = target.pow(2).mean().sqrt().clamp(min=1e-12)
-            if self.g_scale == 0:
-                self.g_scale.copy_(rms)
-            else:
-                rms = torch.minimum(rms, 2 * self.g_scale)   # a spike moves the EMA by at most 1%
-                self.g_scale.mul_(0.99).add_(0.01 * rms)
+            ema = 0.99 * self.g_scale + 0.01 * torch.minimum(rms, 2 * self.g_scale)  # spike moves EMA by at most 1%
+            self.g_scale.copy_(torch.where(self.g_scale == 0, rms, ema)) 
 
         pred: Tensor = self.predictor(state_in.detach())
-        self.tracked = []
+        self.copies = []
         # MSE, not Huber: the synthetic gradient must estimate the conditional *mean* gradient.
         # Huber regresses towards a median on heavy-tailed targets, biasing/shrinking the large components.
         return F.mse_loss(pred, target / self.g_scale), pred, target / self.g_scale, state_in.detach().abs().mean(), self.g_scale
@@ -114,9 +109,10 @@ class SyntheticGradientExtension(TrainingExtension):
         )
 
         self.managers = nn.ModuleList(
-            [SG_ModuleManager(module) for module in trainer.model.modules() if isinstance(module, SG_Block)]
+            [SG_ModuleManager(module) for module in trainer.model.modules() 
+             if isinstance(module, SG_Trackable) and module.sg_track]
         )
-        # Predictors only: manager.parameters() would also include the SG_Block's own weights
+        # Predictors only: manager.parameters() would also include the tracked module's own weights
         self.optim_params = [
             param for manager in self.managers for param in cast(SG_ModuleManager, manager).predictor.parameters()
         ]
@@ -127,11 +123,12 @@ class SyntheticGradientExtension(TrainingExtension):
             self.optim_params,
             betas=(0.9,0.99),                   # 100-step second-momentum memory 
             weight_decay=0,                     # Do not bias towards 0
+            fused=True
         )
 
 
     def before_batch(self, trainer: BaseTrainer) -> None:
-        pass
+        self.optimizer.zero_grad()
 
     def before_chunk(self, trainer: BaseTrainer) -> None:
         for manager in self.managers:
@@ -159,16 +156,13 @@ class SyntheticGradientExtension(TrainingExtension):
             self.state_in = self.state_in + state_in.detach()
             self.g_scale = self.g_scale + g_scale.detach()
 
-        self.optimizer.zero_grad()
         sg_loss.backward()
-        torch.nn.utils.clip_grad_norm_(self.optim_params, 1.0)
-        self.optimizer.step()
-
         self.sg_loss = self.sg_loss + sg_loss.detach()
         
 
     def after_batch(self, trainer: BaseTrainer, primary_loss: float) -> None:
-        return None
+        torch.nn.utils.clip_grad_norm_(self.optim_params, 1.0)
+        self.optimizer.step()
 
     def checkpoint_state(self) -> dict[str, Any]:
         return {
