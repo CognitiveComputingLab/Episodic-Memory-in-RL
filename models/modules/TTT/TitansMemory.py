@@ -10,11 +10,11 @@ from torch.func import functional_call, grad
 from typing import Optional, cast
 
 from models import Stateful
-from models.modules.TTT import MemoryModule, FlattenableState, SG_Trackable
+from models.modules.TTT import MemoryModule, SG_Trackable, ProbeableMemory
 
 TitansMemoryState = tuple[Optional[TensorDict],Optional[TensorDict]]
 
-class TitansMemory(MemoryModule, Stateful[TitansMemoryState], FlattenableState, SG_Trackable):
+class TitansMemory(MemoryModule, Stateful[TitansMemoryState], SG_Trackable, ProbeableMemory):
 
     def __init__(self, e_dim: int, lr: float, memoryModule: nn.Module, sg_track: bool = False, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -22,6 +22,8 @@ class TitansMemory(MemoryModule, Stateful[TitansMemoryState], FlattenableState, 
         self.memoryModule = memoryModule    # 2-layered MLP by default. Its weights are also the learnt initial memory state
         self.memory_state: Optional[TensorDict] = None
         self.momentum_state: Optional[TensorDict] = None
+        self._param_names = [name for name, _ in memoryModule.named_parameters()]   # canonical order of the SG state
+        self._sg_context: list[Tensor] = []     # tokens written since the last chunk start (for the SG predictor)
 
         self.m_retain_proj: nn.Module = nn.Sequential(nn.Linear(e_dim, 1), nn.Sigmoid())   # memory retention gate
         self.s_retain_proj: nn.Module = nn.Sequential(nn.Linear(e_dim, 1), nn.Sigmoid())   # momentum retention gate
@@ -33,13 +35,19 @@ class TitansMemory(MemoryModule, Stateful[TitansMemoryState], FlattenableState, 
         self.out_norm = nn.RMSNorm(e_dim)
 
 
-    def _read(self, params, q: Tensor):
-        read = functional_call(self.memoryModule, dict(params), (q,))
-        return self.out_norm(read)
+    @staticmethod
+    def _norm(norm: nn.RMSNorm, x: Tensor, detach: bool) -> Tensor:
+        weight = norm.weight.detach() if detach and norm.weight is not None else norm.weight
+        return F.rms_norm(x, norm.normalized_shape, weight, norm.eps)
+
+    def read_state(self, params, q: Tensor, detach_norms: bool = False, out_norm: bool = True) -> Tensor:
+        # The one read path: used by forward() and, with detached norm gains, by the synthetic-gradient predictor
+        read = functional_call(self.memoryModule, dict(params), (self._norm(self.qk_norm, q, detach_norms),))
+        return self._norm(self.out_norm, read, detach_norms) if out_norm else read
 
     def forward(self, q: Tensor):   # Read
         assert self.memory_state is not None
-        return vmap(self._read)(self.memory_state, self.qk_norm(q)) 
+        return vmap(self.read_state)(self.memory_state, q)
 
     def _write(self, params, k: Tensor, v: Tensor, lr: Tensor):
         v_pred = functional_call(self.memoryModule, dict(params), (self.qk_norm(k),))
@@ -48,6 +56,8 @@ class TitansMemory(MemoryModule, Stateful[TitansMemoryState], FlattenableState, 
     @torch.compiler.disable
     def write(self, x: Tensor, k: Tensor, v: Tensor, lr: Tensor):
         assert self.memory_state is not None and self.momentum_state is not None
+        if self.sg_track and self.training:
+            self._sg_context.append(x.detach())     # the tokens that produce the next state: context for its SG
         m_retain = self.m_retain_proj(x).mean(dim=1).squeeze(-1)        # Calculate a global decay by meaning from each token (!)
         s_retain = self.s_retain_proj(x).mean(dim=1).squeeze(-1)        # TO-DO: update these to calculate value based on chunk
 
@@ -67,10 +77,12 @@ class TitansMemory(MemoryModule, Stateful[TitansMemoryState], FlattenableState, 
 
     def reset_state(self, batch: int) -> None:
         self.memory_state, self.momentum_state = self._fresh_state(batch)
+        self._sg_context = []
 
     def reset_state_at(self, indices: list[int]) -> None:
         assert self.memory_state is not None and self.momentum_state is not None
         fresh_mem, fresh_momem = self._fresh_state(len(indices))
+        self._sg_context = []
         idx = torch.as_tensor(list(indices), dtype=torch.long, device=self.memory_state.device)
 
         # Create a new state to avoid autograd issues - claude
@@ -95,25 +107,37 @@ class TitansMemory(MemoryModule, Stateful[TitansMemoryState], FlattenableState, 
             self.memory_state = self.memory_state.detach()
             self.momentum_state = self.momentum_state.detach()
 
-    def _leaves(self) -> list[Tensor]:
+    # ---- SG_Trackable: the state is the memory weights plus the momentum, "memory.<param>" / "momentum.<param>"
+
+    def sg_shapes(self) -> dict[str, torch.Size]:
+        shapes = dict(self.memoryModule.named_parameters())
+        return {f"{part}.{name}": shapes[name].shape for part in ("memory", "momentum") for name in self._param_names}
+
+    def sg_state(self) -> dict[str, Tensor]:
         assert self.memory_state is not None and self.momentum_state is not None
-        return [v for td in (self.memory_state, self.momentum_state) for v in td.values()]
+        return {f"{part}.{name}": td[name]
+                for part, td in (("memory", self.memory_state), ("momentum", self.momentum_state))
+                for name in self._param_names}
 
-
-    def flat_state(self) -> Tensor:                      # [b, 2P], keeps graph
-        return torch.cat([v.flatten(1) for v in self._leaves()], dim=1)
-
-    def flat_size(self) -> int:
-        # memory state + momentum state
-        return sum(p.numel() for p in self.memoryModule.parameters()) * 2
-
-    def get_trackable(self) -> list[Tensor]:
-        """Call at chunk start so .grad is available on the carried state after backward."""
-        leaves = self._leaves()
-        for v in leaves:
+    def get_trackable(self) -> dict[str, Tensor]:
+        state = self.sg_state()
+        for v in state.values():
             if v.requires_grad:
                 v.retain_grad()      # fresh/reset state: non-leaf attached to the init params
             else:
                 v.requires_grad_()   # state that was detached after the last chunk
-        return leaves
+        return state
+
+    def peek_sg_context(self) -> Optional[Tensor]:
+        return torch.cat(self._sg_context, dim=1) if self._sg_context else None
+
+    def take_sg_context(self) -> Optional[Tensor]:
+        context = self.peek_sg_context()
+        self._sg_context = []
+        return context
+
+    # ---- ProbeableMemory
+
+    def query_dim(self) -> int:
+        return self.qk_norm.normalized_shape[0]
     

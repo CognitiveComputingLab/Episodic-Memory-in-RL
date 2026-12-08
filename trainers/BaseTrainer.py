@@ -2,6 +2,7 @@ from abc import ABC, abstractmethod
 import os
 import random
 import shutil
+from dataclasses import asdict
 from typing import Any, Generic, TypeVar
 
 import numpy as np
@@ -108,7 +109,7 @@ class BaseTrainer(ABC, Generic[T]):
             config={
                 "model": self.model_config.__dict__,
                 "env": self.env_config.__dict__,
-                "train": self.train_config.__dict__,
+                "train": asdict(self.train_config),          # asdict: nested configs (e.g. SG) log as dicts
                 "dataset": self.dataset_config.__dict__,
             },
             resume_from=resume_from

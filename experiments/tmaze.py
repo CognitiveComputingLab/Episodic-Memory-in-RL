@@ -1,4 +1,4 @@
-from configs import RunConfig
+from configs import RunConfig, SyntheticGradientConfig
 from datahandling.datasets.configs import EpisodeDatasetConfig
 from environments.configs import XMazeConfig
 from models.DTi.Config import DTi_Config
@@ -6,7 +6,7 @@ from models.TBD.Config import TBD_Config
 from trainers.EpisodeTrainer import EpisodeTrainConfig
 from train import train
 
-def run(id: int):
+def make_config(id: int) -> RunConfig:
 
     model_config = DTi_Config(
             context_len=5,
@@ -74,12 +74,15 @@ def run(id: int):
         checkpoint_every=100,
         checkpoint_path=f'./checkpoints/run_{id}',
         resume_from=None,
-        synthetic_grads=True
+        synthetic_grads=SyntheticGradientConfig(predictor="full")
     )
 
     dataset_config = EpisodeDatasetConfig(
         workers=4
     )
 
-    config = RunConfig(model_config, env_config, dataset_config, train_config)
-    train(config)
+    return RunConfig(model_config, env_config, dataset_config, train_config)
+
+
+def run(id: int):
+    train(make_config(id))
