@@ -82,10 +82,57 @@ def probe_gradients(read_fn: ReadFn, memory: State, p: Tensor, u: Tensor, u_mom:
     return {**{f"memory.{n}": g for n, g in g_mem.items()}, **{f"momentum.{n}": g for n, g in g_mom.items()}}
 
 
+class MemoryConditioning(nn.Module):
+    """Probe tokens look at the context and at the memory itself before the probes are chosen (pre-norm residual):
+
+        z = z + CrossAttn(z, [null; context])        (if use_context)
+        z = z + read_out(M_h(query(z)))              the memory's own read at the tokens' queries
+        z = z + SelfAttn(z)                          the probes coordinate, having seen the context and the memory
+        z = z + FFN(z)
+
+    The read is differentiable in its queries (so `query` learns where to look) but not in h, which is detached.
+    """
+
+    def __init__(self, read_fn: ReadFn, d: int, d_model: int, use_context: bool) -> None:
+        super().__init__()
+        self.read_fn = read_fn
+        self.use_context = use_context
+        if use_context:
+            self.context_in = nn.Linear(d, d_model)
+            self.null_context = nn.Parameter(torch.zeros(1, 1, d_model))     # always attendable (W_0 has no context)
+            self.cross_norm = nn.LayerNorm(d_model)
+            self.cross_attn = nn.MultiheadAttention(d_model, num_heads=1, batch_first=True)
+        self.read_norm = nn.LayerNorm(d_model)
+        self.query = nn.Linear(d_model, d, bias=False)
+        self.read_out = nn.Linear(d, d_model)
+        self.self_norm = nn.LayerNorm(d_model)
+        self.self_attn = nn.MultiheadAttention(d_model, num_heads=1, batch_first=True)
+        self.ffn = nn.Sequential(nn.LayerNorm(d_model), nn.Linear(d_model, 4 * d_model), nn.GELU(),
+                                 nn.Linear(4 * d_model, d_model))
+
+    def forward(self, z: Tensor, memory: State, context: Optional[Tensor], context_mask: Optional[Tensor]) -> Tensor:
+        b = next(iter(memory.values())).shape[0]
+        z = z.expand(b, -1, -1)                                                              # [b, n, d_model]
+        if self.use_context:
+            keys = self.null_context.expand(b, -1, -1)
+            mask = torch.zeros(b, 1, dtype=torch.bool, device=z.device)
+            if context is not None:
+                if context_mask is None:
+                    context_mask = torch.zeros(context.shape[:2], dtype=torch.bool, device=context.device)
+                keys = torch.cat([keys, self.context_in(context)], dim=1)
+                mask = torch.cat([mask, context_mask], dim=1)
+            q = self.cross_norm(z)
+            z = z + self.cross_attn(q, keys, keys, key_padding_mask=mask, need_weights=False)[0]
+        z = z + self.read_out(vmap(self.read_fn)(memory, self.query(self.read_norm(z))))
+        q = self.self_norm(z)
+        z = z + self.self_attn(q, q, q, need_weights=False)[0]
+        return z + self.ffn(z)
+
+
 class ProbePredictor(SG_Predictor):
     """Probe-structured predictor. See docs/sg_scalable_predictor_plan.md.
 
-        z_i  learnt probe tokens  (+ cross-attention to the context, if enabled)
+        z_i  learnt probe tokens  (+ cross-attention to the context, if enabled; or MemoryConditioning)
         p_i  = probe_proj(z_i)                        probe queries
         r_i  = read(h, p_i)                           the memory's own read, detached
         t_i  = trunk(z_i + read_in(r_i))              attention/FFN over the probe tokens
@@ -102,7 +149,8 @@ class ProbePredictor(SG_Predictor):
             d_model: int,
             layers: int,
             use_context: bool,
-            out_norm: bool
+            out_norm: bool,
+            memory_conditioning: bool = False,
             ) -> None:
         super().__init__()
 
@@ -116,7 +164,10 @@ class ProbePredictor(SG_Predictor):
         self.probe_proj = nn.Linear(d_model, d, bias=False)             # no bias: a shared offset would align all probes
 
         self.context_attn: Optional[nn.TransformerDecoderLayer] = None
-        if use_context:
+        self.memory_conditioning: Optional[MemoryConditioning] = None
+        if memory_conditioning:
+            self.memory_conditioning = MemoryConditioning(self.read_fn, d, d_model, use_context)
+        elif use_context:
             self.context_in = nn.Linear(d, d_model)
             self.null_context = nn.Parameter(torch.zeros(1, 1, d_model))     # always attendable (W_0 has no context)
             self.context_attn = nn.TransformerDecoderLayer(
@@ -154,7 +205,12 @@ class ProbePredictor(SG_Predictor):
         memory = {name.removeprefix("memory."): t for name, t in state.items() if name.startswith("memory.")}
         b = next(iter(memory.values())).shape[0]
 
-        z = self.tokens if self.context_attn is None else self._condition(b, context, context_mask)   # [n|b n, d_model]
+        if self.memory_conditioning is not None:
+            z = self.memory_conditioning(self.tokens, memory, context, context_mask)                  # [b, n, d_model]
+        elif self.context_attn is not None:
+            z = self._condition(b, context, context_mask)                                              # [b, n, d_model]
+        else:
+            z = self.tokens                                                                            # [n, d_model]
         p = self.probe_proj(z)                                                                         # [n|b n, d]
 
         # Reads at the probes, not scale-normalised before the network (log lesson 1). Detached, so the only
@@ -184,5 +240,6 @@ def build_predictor(trackable: SG_Trackable, config: SyntheticGradientConfig) ->
         return ProbePredictor(
             trackable, config.n_probes, config.probe_d_model, config.probe_layers,
             use_context=config.probe_context, out_norm=config.probe_out_norm,
+            memory_conditioning=config.probe_memory_conditioning,
         )
     raise ValueError(f"Unknown synthetic-gradient predictor {config.predictor!r}")

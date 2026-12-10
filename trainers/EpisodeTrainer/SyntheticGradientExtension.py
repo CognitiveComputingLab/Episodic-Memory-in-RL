@@ -1,6 +1,7 @@
+from contextlib import contextmanager
 from dataclasses import dataclass
 from math import ceil
-from typing import Any, Optional, cast
+from typing import Any, Iterator, Optional, cast
 
 import torch
 import torch.nn as nn
@@ -48,6 +49,8 @@ class TrackedState:
     context: Optional[Tensor]   # tokens of the chunk whose writes produced this state (None for W_0)
     position: int               # chunk index within the episode
     boundary: bool              # crossed an SG cut: its target is bootstrapped from the next window's SG
+    # Added to leaves[name].grad to form the target: re-weights the injected ghat's share (bootstrap_discount)
+    target_correction: Optional[State] = None
 
 
 @dataclass
@@ -59,6 +62,37 @@ class WindowData:
     position: Tensor            # [rows] chunk index
     context: Optional[Tensor]   # [rows, T, d]
     context_mask: Optional[Tensor]  # [rows, T], True = padding
+
+
+@contextmanager
+def grads_preserved(tensors: list[Tensor]) -> Iterator[None]:
+    """torch.autograd.grad also fires retain_grad hooks, so an auxiliary autograd.grad call would add its gradient
+    into the .grad (the predictor target) of every tracked state on its path. Restore those .grad afterwards."""
+    saved = [t.grad for t in tensors]
+    try:
+        yield
+    finally:
+        for t, g in zip(tensors, saved):
+            t.grad = g
+
+
+def centre_per_position(x: Tensor, position: Tensor, w: Tensor, positions: int) -> Tensor:
+    """x [rows, D] minus the mean of the rows with weight w at the same chunk position: the episode-specific part."""
+    counts = x.new_zeros(positions).index_add_(0, position, w).clamp(min=1)
+    sums = x.new_zeros(positions, x.shape[1]).index_add_(0, position, x * w[:, None])
+    return x - (sums / counts[:, None])[position]
+
+
+def without_component_along(g: Tensor, h: Tensor) -> Tensor:
+    """g minus its projection onto h, per sample (dim 0). Injected as the gradient at h, it then cannot change |h| to
+    first order: d|h|^2 = -2 <h, g> = 0."""
+    dims = tuple(range(1, g.dim()))
+    along = (g * h).sum(dims, keepdim=True) / h.pow(2).sum(dims, keepdim=True).clamp(min=1e-30)
+    return g - along * h
+
+
+def flat(state: State) -> Tensor:
+    return torch.cat([v.flatten(1) for v in state.values()], dim=1)
 
 
 def pad_contexts(contexts: list[Optional[Tensor]], batch: int) -> tuple[Optional[Tensor], Optional[Tensor]]:
@@ -91,7 +125,12 @@ class SG_ModuleManager(nn.Module):
 
         self.tracked = tracked
         self.predictor = build_predictor(tracked, config)
-        self.injection_scale = config.injection_scale
+        self.injection_scale = config.injection_scale   # the current value: SyntheticGradientExtension applies the schedule
+        self.inject_centred = config.inject_centred
+        self.inject_balanced = config.inject_balanced
+        self.inject_orthogonal = config.inject_orthogonal
+        self.bootstrap_discount = config.bootstrap_discount     # None: follows injection_scale
+        self.train_cuts_only = config.train_rows == "cuts"
 
         self.tracked_states: list[TrackedState] = []
         self.position = 0           # index of the next chunk in the current episode
@@ -104,6 +143,14 @@ class SG_ModuleManager(nn.Module):
         self.batch_count: Tensor
         self.register_buffer("batch_sq", torch.zeros(max_positions), persistent=False)
         self.register_buffer("batch_count", torch.zeros(max_positions), persistent=False)
+
+        # Balanced injection, per position: rho = EMA of <ghat_c, target_c> / |target_c|^2 on cut rows (see config)
+        self.rho: Tensor
+        self.batch_rho_num: Tensor
+        self.batch_rho_den: Tensor
+        self.register_buffer("rho", torch.zeros(max_positions))
+        self.register_buffer("batch_rho_num", torch.zeros(max_positions), persistent=False)
+        self.register_buffer("batch_rho_den", torch.zeros(max_positions), persistent=False)
 
     def start_episode(self) -> None:
         self.position = 0
@@ -121,6 +168,9 @@ class SG_ModuleManager(nn.Module):
         ))
         self.position += 1
 
+    def tracked_tensors(self) -> list[Tensor]:
+        return [t for s in self.tracked_states for t in s.leaves.values()]
+
     def future_loss(self) -> Tensor:
         """Surrogate whose gradient w.r.t. the boundary state is the synthetic gradient. Call at the end of a window."""
         state = self.tracked.sg_state()
@@ -128,8 +178,28 @@ class SG_ModuleManager(nn.Module):
         with torch.no_grad():
             # Detach explicitly: torch.func (used by the probe predictor) ignores an outer no_grad
             ghat = self.predictor({n: t.detach() for n, t in state.items()}, context)
-            scale = self.injection_scale * self.g_scale[self.position]   # the boundary state starts chunk `position`
-        return sum((state[n] * ghat[n]).sum() for n in state) * scale
+            if self.inject_centred or self.inject_balanced:
+                keep = self.rho[self.position].clamp(0, 1) if self.inject_balanced else 0.0   # share of the mean kept
+                ghat = {n: g - (1 - keep) * g.mean(dim=0, keepdim=True) for n, g in ghat.items()}
+            if self.inject_orthogonal:
+                ghat = {n: without_component_along(g, state[n].detach()) for n, g in ghat.items()}
+        # The boundary state starts chunk `position`; ghat is in units of that position's g_scale
+        unit = sum((state[n] * ghat[n]).sum() for n in state) * self.g_scale[self.position]
+        if self.bootstrap_discount is not None and self.bootstrap_discount != self.injection_scale:
+            self._reweight_bootstrap(unit, self.bootstrap_discount - self.injection_scale)
+        return unit * self.injection_scale
+
+    def _reweight_bootstrap(self, unit: Tensor, weight: float) -> None:
+        """The backward of injection_scale * unit puts injection_scale x (ghat's backprop) into this window's targets.
+        Add `weight` x that backprop to each tracked state's target, so the total is bootstrap_discount x it."""
+        leaves = self.tracked_tensors()
+        with grads_preserved(leaves):
+            grads = iter(torch.autograd.grad(unit, leaves, retain_graph=True, allow_unused=True))
+        for s in self.tracked_states:
+            s.target_correction = {}
+            for name, t in s.leaves.items():
+                g = next(grads)
+                s.target_correction[name] = torch.zeros_like(t) if g is None else weight * g
 
     def window_data(self) -> WindowData:
         """This window's tracked states and their true gradients. Call after the window's backward."""
@@ -138,12 +208,17 @@ class SG_ModuleManager(nn.Module):
         device = next(iter(states[0].leaves.values())).device
 
         def stack(get) -> State:
-            return {name: torch.cat([get(s.leaves[name]) for s in states]) for name in states[0].leaves}
+            return {name: torch.cat([get(s, name) for s in states]) for name in states[0].leaves}
+
+        def target(s: TrackedState, name: str) -> Tensor:
+            t = s.leaves[name]
+            g = t.grad if t.grad is not None else torch.zeros_like(t)
+            return g if s.target_correction is None else g + s.target_correction[name]
 
         context, context_mask = pad_contexts([s.context for s in states], batch)
         return WindowData(
-            state=stack(lambda t: t.detach()),
-            target=stack(lambda t: t.grad if t.grad is not None else torch.zeros_like(t)),
+            state=stack(lambda s, name: s.leaves[name].detach()),
+            target=stack(target),
             boundary=torch.tensor([s.boundary for s in states], device=device).repeat_interleave(batch),
             position=torch.tensor([s.position for s in states], device=device).repeat_interleave(batch),
             context=context,
@@ -166,11 +241,27 @@ class SG_ModuleManager(nn.Module):
         # MSE, not Huber: the synthetic gradient must estimate the conditional *mean* gradient.
         # Huber regresses towards a median on heavy-tailed targets, biasing/shrinking the large components.
         sq_err = {n: (pred[n] - target[n]).pow(2) for n in pred}
-        loss = sum(e.sum() for e in sq_err.values()) / sum(e.numel() for e in sq_err.values())
+        if self.train_cuts_only:
+            # Rows are equal-sized, so this is the MSE over cut rows. A window without any (the first, at W_0) gives a
+            # zero loss that is still attached to the graph.
+            row_err = sum(e.flatten(1).sum(1) for e in sq_err.values())
+            loss = (row_err * data.boundary).sum() / (data.boundary.sum() * row_err.new_tensor(row_count)).clamp(min=1)
+        else:
+            loss = sum(e.sum() for e in sq_err.values()) / sum(e.numel() for e in sq_err.values())
 
         with torch.no_grad():
+            if self.inject_balanced:
+                self._accumulate_balance(data, pred, target)
             self._add_metrics(metrics, data, pred, target, sq_err)
         return loss
+
+    def _accumulate_balance(self, data: WindowData, pred: State, target: State) -> None:
+        """This batch's <ghat_c, target_c> and |target_c|^2 per position, on cut rows (where ghat is injected)."""
+        w = data.boundary.float()
+        p_c = centre_per_position(flat(pred), data.position, w, len(self.rho))
+        t_c = centre_per_position(flat(target), data.position, w, len(self.rho))
+        self.batch_rho_num.index_add_(0, data.position, (p_c * t_c).sum(1) * w)
+        self.batch_rho_den.index_add_(0, data.position, t_c.pow(2).sum(1) * w)
 
     def _accumulate_scale(self, position: Tensor, row_sq: Tensor, row_count: float) -> None:
         self.batch_sq.index_add_(0, position, row_sq)
@@ -188,6 +279,12 @@ class SG_ModuleManager(nn.Module):
         self.g_scale.copy_(torch.where(seen, ema, self.g_scale))
         self.batch_sq.zero_()
         self.batch_count.zero_()
+        if self.inject_balanced:
+            seen = self.batch_rho_den > 0
+            estimate = (self.batch_rho_num / self.batch_rho_den.clamp(min=1e-30)).clamp(0, 1)
+            self.rho.copy_(torch.where(seen, 0.95 * self.rho + 0.05 * estimate, self.rho))
+            self.batch_rho_num.zero_()
+            self.batch_rho_den.zero_()
 
     def _add_metrics(self, metrics: MetricSums, data: WindowData, pred: State, target: State, sq_err: State) -> None:
         row_err = sum(e.flatten(1).sum(1) for e in sq_err.values()) / sum(e[0].numel() for e in sq_err.values())
@@ -219,19 +316,38 @@ class SG_ModuleManager(nn.Module):
         well (low rel_sq_err) and still have cos_centred ~ 0.
         """
         w = data.boundary.float()
-        p = torch.cat([v.flatten(1) for v in pred.values()], dim=1)
-        t = torch.cat([v.flatten(1) for v in target.values()], dim=1)
-
-        counts = torch.zeros_like(self.g_scale).index_add_(0, data.position, w).clamp(min=1)
-        def centre(x: Tensor) -> Tensor:
-            sums = x.new_zeros(len(self.g_scale), x.shape[1]).index_add_(0, data.position, x * w[:, None])
-            return x - (sums / counts[:, None])[data.position]
-        p_c, t_c = centre(p), centre(t)
+        p, t = flat(pred), flat(target)
+        p_c = centre_per_position(p, data.position, w, len(self.g_scale))
+        t_c = centre_per_position(t, data.position, w, len(self.g_scale))
 
         metrics.add("cos", (F.cosine_similarity(p, t, dim=1) * w).sum(), w.sum())
+        # Negative: injecting ghat pushes the state to grow (the surrogate <h, ghat> is linear in h). See inject_orthogonal
+        metrics.add("cos_state", (F.cosine_similarity(p, flat(data.state), dim=1) * w).sum(), w.sum())
         metrics.add("cos_centred", (F.cosine_similarity(p_c, t_c, dim=1) * w).sum(), w.sum())
         # Share of the boundary target energy that is episode-specific
         metrics.add("target_centred_frac", (t_c.pow(2).sum(1) * w).sum(), (t.pow(2).sum(1) * w).sum())
+        if self.inject_balanced:
+            metrics.add("balance_rho", (self.rho[data.position] * w).sum(), w.sum())
+
+
+def write_gate_parameters(model: nn.Module, tracked: SG_Trackable) -> list[nn.Parameter]:
+    """Parameters that scale every write alike: the tracked module's own gates plus the lr gate of the block hosting it
+    (a module whose `mem` is the tracked module). The surrogate's gradient on them only sees ghat's batch mean."""
+    params = list(tracked.sg_gate_parameters())
+    for module in model.modules():
+        if getattr(module, "mem", None) is tracked and hasattr(module, "lr_proj"):
+            params += list(module.lr_proj.parameters())
+    return params
+
+
+def injection_schedule(config: SyntheticGradientConfig, batch: int) -> float:
+    """0 during the warm-up, then a linear ramp up to config.injection_scale."""
+    after = batch - config.injection_warmup
+    if after < 0:
+        return 0.0
+    if config.injection_ramp == 0:
+        return config.injection_scale
+    return config.injection_scale * min(1.0, (after + 1) / config.injection_ramp)
 
 
 class SyntheticGradientExtension(TrainingExtension):
@@ -250,6 +366,13 @@ class SyntheticGradientExtension(TrainingExtension):
         self.optimizer: torch.optim.AdamW
         self.optim_params: list[nn.Parameter]
         self.metrics = MetricSums()
+        self.batches_done = 0       # drives the injection schedule
+
+        # gate_grads "log"/"block": the surrogate's gradient on the write gates, this window and summed over the batch
+        self.gate_params: list[nn.Parameter] = []
+        self.window_gate_grads: Optional[tuple[Optional[Tensor], ...]] = None
+        self.batch_gate_grads: list[Tensor] = []
+        self.final_window = False
 
 
     def attach(self, trainer: BaseTrainer) -> None:
@@ -267,6 +390,8 @@ class SyntheticGradientExtension(TrainingExtension):
         ]
 
         self.managers.to(self.device)
+        if self.config.gate_grads != "pass":
+            self.gate_params = [p for m in self._managers() for p in write_gate_parameters(trainer.model, m.tracked)]
 
         self.optimizer = torch.optim.AdamW(
             self.optim_params,
@@ -281,39 +406,71 @@ class SyntheticGradientExtension(TrainingExtension):
 
     def before_batch(self, trainer: BaseTrainer) -> None:
         self.optimizer.zero_grad()
+        scale = injection_schedule(self.config, self.batches_done)
         for manager in self._managers():
             manager.start_episode()
+            manager.injection_scale = scale
+        self.metrics.add("injection_scale", torch.tensor(scale, device=self.device), 1)
+        self.batch_gate_grads = [torch.zeros_like(p) for p in self.gate_params]
 
     def before_chunk(self, trainer: BaseTrainer) -> None:
         for manager in self._managers():
             manager.track_state()
 
     def modify_loss(self, trainer: BaseTrainer, loss: torch.Tensor, is_episode_end: bool) -> torch.Tensor:
-        if not is_episode_end:
-            for manager in self._managers():
-                loss = loss + manager.future_loss()
-        return loss
+        self.final_window = is_episode_end
+        if is_episode_end:
+            return loss
+        surrogate = sum(manager.future_loss() for manager in self._managers())
+        if self.gate_params:
+            with grads_preserved([t for manager in self._managers() for t in manager.tracked_tensors()]):
+                self.window_gate_grads = torch.autograd.grad(surrogate, self.gate_params, retain_graph=True,
+                                                             allow_unused=True)
+        return loss + surrogate
 
     def post_backward(self, trainer: BaseTrainer) -> None:
+        self._handle_gate_grads()
         sg_loss = torch.zeros((), device=trainer.train_config.device)
         for manager in self._managers():
             sg_loss = sg_loss + manager.predictor_loss(self.metrics)
         sg_loss.backward()
+
+    def _handle_gate_grads(self) -> None:
+        """After a window's backward: account for (and with "block", remove) the surrogate's gradient on the gates.
+        At the episode's last window, before the optimiser clips anything, log injected vs task gradient norms."""
+        if self.window_gate_grads is not None:
+            for p, g, total in zip(self.gate_params, self.window_gate_grads, self.batch_gate_grads):
+                if g is None:
+                    continue
+                total += g
+                if self.config.gate_grads == "block":
+                    assert p.grad is not None
+                    p.grad -= g
+            self.window_gate_grads = None
+        if self.final_window and self.gate_params:
+            blocked = self.config.gate_grads == "block"
+            injected = sum(g.pow(2).sum() for g in self.batch_gate_grads)
+            task = sum(((p.grad if p.grad is not None else torch.zeros_like(p)) - (0 if blocked else g)).pow(2).sum()
+                       for p, g in zip(self.gate_params, self.batch_gate_grads))
+            self.metrics.add("gate_grad_injected", injected.sqrt(), 1)
+            self.metrics.add("gate_grad_task", task.sqrt(), 1)
 
     def after_batch(self, trainer: BaseTrainer, primary_loss: float) -> None:
         torch.nn.utils.clip_grad_norm_(self.optim_params, 1.0)
         self.optimizer.step()
         for manager in self._managers():
             manager.end_batch()
+        self.batches_done += 1
 
     def checkpoint_state(self) -> dict[str, Any]:
         return {
             # g_scale is part of the predictor's target definition, so it must travel with the weights
             "managers": [
-                {"predictor": m.predictor.state_dict(), "g_scale": m.g_scale.clone()}
+                {"predictor": m.predictor.state_dict(), "g_scale": m.g_scale.clone(), "rho": m.rho.clone()}
                 for m in self._managers()
             ],
             "optimizer": self.optimizer.state_dict(),
+            "batches_done": self.batches_done,
         }
 
     def restore_checkpoint(self, state: dict[str, Any]) -> None:
@@ -325,7 +482,10 @@ class SyntheticGradientExtension(TrainingExtension):
         for manager, entry in zip(self._managers(), saved):
             manager.predictor.load_state_dict(entry["predictor"])
             manager.g_scale.copy_(entry["g_scale"])
+            if "rho" in entry:
+                manager.rho.copy_(entry["rho"])
         self.optimizer.load_state_dict(state["optimizer"])
+        self.batches_done = state.get("batches_done", 0)
 
     def log_step(self, trainer):
         return self.metrics.read(prefix="sg/")

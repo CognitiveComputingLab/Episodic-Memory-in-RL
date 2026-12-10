@@ -1,4 +1,5 @@
 """Tests for the synthetic-gradient extension and the probe-structured predictor (docs/sg_scalable_predictor_plan.md)."""
+import dataclasses
 from types import SimpleNamespace
 
 import pytest
@@ -9,7 +10,7 @@ import torch.nn.functional as F
 from configs import SyntheticGradientConfig
 from models.modules.TTT import titans_mlp, TitansMemory
 from trainers.EpisodeTrainer import SyntheticGradientExtension
-from trainers.EpisodeTrainer.SyntheticGradientExtension import MetricSums, SG_ModuleManager
+from trainers.EpisodeTrainer.SyntheticGradientExtension import MetricSums, SG_ModuleManager, injection_schedule
 from trainers.EpisodeTrainer.SyntheticGradientPredictors import ProbePredictor, probe_gradients
 
 D, B, T = 8, 3, 5
@@ -20,6 +21,8 @@ PREDICTORS = {
     "probe": SyntheticGradientConfig(predictor="probe", n_probes=4, probe_d_model=16),
     "probe_raw_read": SyntheticGradientConfig(predictor="probe", n_probes=4, probe_d_model=16, probe_out_norm=False),
     "probe_context": SyntheticGradientConfig(predictor="probe", n_probes=4, probe_d_model=16, probe_context=True),
+    "probe_memory": SyntheticGradientConfig(predictor="probe", n_probes=4, probe_d_model=16, probe_context=True,
+                                            probe_memory_conditioning=True),
 }
 
 
@@ -43,7 +46,8 @@ def memory_weights(memory: TitansMemory) -> dict[str, torch.Tensor]:
 
 def probe_predictor(memory: TitansMemory, config: SyntheticGradientConfig) -> ProbePredictor:
     return ProbePredictor(memory, config.n_probes, config.probe_d_model, config.probe_layers,
-                          use_context=config.probe_context, out_norm=config.probe_out_norm)
+                          use_context=config.probe_context, out_norm=config.probe_out_norm,
+                          memory_conditioning=config.probe_memory_conditioning)
 
 
 def test_sg_state_matches_shapes():
@@ -132,7 +136,7 @@ def test_out_norm_read_gradient_has_no_scale_component():
     assert (cosine_with_output_layer(False) > 1e-3).any()      # the raw read has no such property
 
 
-@pytest.mark.parametrize("name", ["probe", "probe_context"])
+@pytest.mark.parametrize("name", ["probe", "probe_context", "probe_memory"])
 def test_probe_predictor_starts_at_zero(name):
     memory = make_memory()
     memory.reset_state(B)
@@ -152,6 +156,20 @@ def test_probe_predictor_does_not_own_memory_weights():
     assert not any(id(p) in memory_params for p in predictor.parameters())
 
 
+def test_memory_conditioning_makes_probes_depend_on_the_memory():
+    """With probe_memory_conditioning, samples whose memories differ get different probe tokens (same context)."""
+    memory = make_memory()
+    predictor = probe_predictor(memory, PREDICTORS["probe_memory"])
+    memory.reset_state(B)
+    write(memory)
+    weights = memory_weights(memory)
+    same = {n: t[:1].expand_as(t) for n, t in weights.items()}         # every sample holds sample 0's memory
+    z = predictor.memory_conditioning(predictor.tokens, weights, None, None)
+    z_same = predictor.memory_conditioning(predictor.tokens, same, None, None)
+    assert not torch.allclose(z[0], z[1])
+    assert torch.allclose(z_same[0], z_same[1])
+
+
 def run_window(memory: TitansMemory, manager: SG_ModuleManager) -> None:
     """Two chunks then a cut: track, write, track, write, inject the SG and backprop a task loss."""
     memory.reset_state(B)
@@ -161,6 +179,27 @@ def run_window(memory: TitansMemory, manager: SG_ModuleManager) -> None:
         write(memory)
     loss = memory(torch.randn(B, T, D)).pow(2).mean() + manager.future_loss()
     loss.backward()
+
+
+def test_targets_are_partial_derivatives_whether_or_not_the_state_is_attached():
+    """An attached state's target must equal what the same state gets as a fresh leaf (cut there). The memory is
+    computed from the momentum, so a plain retain_grad on the momentum would also collect the memory's gradient."""
+    def targets(cut: bool) -> dict[str, torch.Tensor]:
+        memory = make_memory()
+        memory.reset_state(B)
+        torch.manual_seed(1)
+        write(memory)
+        if cut:
+            memory.detach_state()
+        leaves = memory.get_trackable()
+        write(memory)
+        memory(torch.randn(B, T, D)).pow(2).mean().backward()
+        return {name: t.grad for name, t in leaves.items()}
+
+    attached, cut = targets(cut=False), targets(cut=True)
+    for name in attached:
+        assert torch.allclose(attached[name], cut[name], atol=1e-7), name
+    assert cut["momentum.2.bias"].abs().sum() > 0
 
 
 @pytest.mark.parametrize("name", list(PREDICTORS))
@@ -237,6 +276,7 @@ def test_alignment_metrics_separate_shared_and_episode_specific_parts():
     data = SimpleNamespace(
         boundary=torch.tensor([True] * 6 + [False] * 2),      # the inner rows are noise: they must be ignored
         position=torch.tensor([2, 2, 2, 3, 3, 3, 0, 0]),
+        state={n: torch.randn(rows, *s) for n, s in shapes.items()},
     )
     def alignment(pred):
         metrics = MetricSums()
@@ -253,7 +293,219 @@ def test_alignment_metrics_separate_shared_and_episode_specific_parts():
     assert 0 < wrong_specifics["target_centred_frac"] < 0.05
 
 
-@pytest.mark.parametrize("name", ["full", "probe_context"])
+def test_injection_schedule_warms_up_then_ramps():
+    config = SyntheticGradientConfig(injection_scale=0.5, injection_warmup=3, injection_ramp=4)
+    assert [injection_schedule(config, b) for b in range(9)] == [0, 0, 0, 0.125, 0.25, 0.375, 0.5, 0.5, 0.5]
+    assert injection_schedule(SyntheticGradientConfig(injection_scale=0.5), 0) == 0.5     # no schedule by default
+
+
+def test_centred_injection_has_no_shared_component():
+    """With inject_centred, the gradient the surrogate injects into the boundary state averages to 0 over the batch."""
+    memory = make_memory()
+    manager = SG_ModuleManager(memory, SyntheticGradientConfig(predictor="probe", n_probes=4, probe_d_model=16,
+                                                                inject_centred=True), POSITIONS)
+    with torch.no_grad():
+        for p in manager.predictor.parameters():
+            p.add_(0.1 * torch.randn_like(p))       # non-zero heads, so ghat is not trivially 0
+        manager.g_scale.fill_(1.0)
+    memory.reset_state(B)
+    manager.start_episode()
+    manager.track_state()
+    write(memory)
+    state = memory.sg_state()
+    injected = torch.autograd.grad(manager.future_loss(), list(state.values()))
+    assert all(g.abs().sum() > 0 for g in injected)
+    assert all(g.mean(dim=0).abs().max() < 1e-6 for g in injected)
+
+
+def sg_window(config: SyntheticGradientConfig, cut: bool = False) -> SG_ModuleManager:
+    """Deterministic: track W_0, write, (cut,) track, write, inject a non-zero SG and backprop a task loss."""
+    memory = make_memory()
+    manager = SG_ModuleManager(memory, config, POSITIONS)
+    torch.manual_seed(2)
+    with torch.no_grad():
+        for p in manager.predictor.parameters():
+            p.add_(0.1 * torch.randn_like(p))       # non-zero heads, so ghat is not trivially 0
+        manager.g_scale.fill_(1.0)
+    memory.reset_state(B)
+    manager.start_episode()
+    manager.track_state()
+    write(memory)
+    if cut:
+        memory.detach_state()
+    manager.track_state()
+    write(memory)
+    (memory(torch.randn(B, T, D)).pow(2).mean() + manager.future_loss()).backward()
+    return manager
+
+
+def test_bootstrap_discount_reweights_only_the_injected_part():
+    """Targets = window gradient + discount x (backprop of the injected ghat), whatever the injection scale."""
+    def targets(**kw) -> dict[str, torch.Tensor]:
+        config = SyntheticGradientConfig(predictor="probe", n_probes=4, probe_d_model=16, **kw)
+        return sg_window(config).window_data().target
+
+    local = targets(injection_scale=0.0)                     # nothing injected
+    full = targets()                                         # discount follows injection_scale = 1
+    assert any((full[n] - local[n]).abs().max() > 1e-6 for n in full)
+    for kw, weight in [(dict(bootstrap_discount=0.0), 0.0), (dict(bootstrap_discount=0.5), 0.5),
+                       (dict(injection_scale=0.0, bootstrap_discount=1.0), 1.0)]:
+        got = targets(**kw)
+        for n in got:
+            assert torch.allclose(got[n], local[n] + weight * (full[n] - local[n]), atol=1e-6), (kw, n)
+
+
+def test_train_rows_cuts_ignores_non_cut_rows():
+    config = SyntheticGradientConfig(predictor="probe", n_probes=4, probe_d_model=16, train_rows="cuts")
+    def loss(spike_w0: bool) -> torch.Tensor:
+        manager = sg_window(config, cut=True)
+        assert [s.boundary for s in manager.tracked_states] == [False, True]
+        if spike_w0:     # W_0 is behind the cut, so its target is all correction
+            manager.tracked_states[0].target_correction = {
+                n: torch.full_like(t, 1000.0) for n, t in manager.tracked_states[0].leaves.items()}
+        return manager.predictor_loss(MetricSums())
+
+    assert loss(spike_w0=False) > 0
+    assert torch.equal(loss(spike_w0=False), loss(spike_w0=True))
+
+
+def injected_gradient(config: SyntheticGradientConfig, rho: float) -> list[torch.Tensor]:
+    """The gradient the surrogate injects into a boundary state, with the balance rho set at its position."""
+    return injected_gradient_and_state(config, rho)[0]
+
+
+def injected_gradient_and_state(config: SyntheticGradientConfig, rho: float = 0.0):
+    memory = make_memory()
+    manager = SG_ModuleManager(memory, config, POSITIONS)
+    torch.manual_seed(3)
+    with torch.no_grad():
+        for p in manager.predictor.parameters():
+            p.add_(0.1 * torch.randn_like(p))       # non-zero heads, so ghat is not trivially 0
+        manager.g_scale.fill_(1.0)
+        manager.rho.fill_(rho)
+    memory.reset_state(B)
+    manager.start_episode()
+    manager.track_state()
+    write(memory)
+    memory.detach_state()
+    state = memory.get_trackable()      # a boundary state: independent leaves, so each grad is that tensor's own ghat
+    grads = list(torch.autograd.grad(manager.future_loss(), list(state.values())))
+    return grads, [t.detach() for t in state.values()]
+
+
+def test_balanced_injection_interpolates_between_centred_and_plain():
+    probe = dict(predictor="probe", n_probes=4, probe_d_model=16)
+    plain = injected_gradient(SyntheticGradientConfig(**probe), rho=0.0)
+    centred = injected_gradient(SyntheticGradientConfig(**probe, inject_centred=True), rho=0.0)
+    balanced = SyntheticGradientConfig(**probe, inject_balanced=True)
+    for got, want in [(injected_gradient(balanced, 0.0), centred), (injected_gradient(balanced, 1.0), plain)]:
+        assert all(torch.allclose(g, w, atol=1e-7) for g, w in zip(got, want))
+    half = injected_gradient(balanced, 0.25)
+    for h, p, c in zip(half, plain, centred):     # the shared part is scaled by rho, the rest untouched
+        assert torch.allclose(h, c + 0.25 * (p - c), atol=1e-7)
+
+
+@pytest.mark.parametrize("predictor", ["full", "probe"])
+def test_orthogonal_injection_removes_only_the_component_along_the_state(predictor):
+    probe = dict(predictor=predictor, n_probes=4, probe_d_model=16)
+    plain, state = injected_gradient_and_state(SyntheticGradientConfig(**probe))
+    orth, _ = injected_gradient_and_state(SyntheticGradientConfig(**probe, inject_orthogonal=True))
+    for o, p, h in zip(orth, plain, state):
+        o, p, h = o.flatten(1), p.flatten(1), h.flatten(1)
+        assert (o * h).sum(1).abs().max() <= 1e-5 * (p.norm(dim=1) * h.norm(dim=1)).max()     # cannot change |h|
+        removed = p - o                                                                       # a multiple of h, per sample
+        coef = (removed * h).sum(1, keepdim=True) / h.pow(2).sum(1, keepdim=True)
+        assert torch.allclose(removed, coef * h, atol=1e-6)
+        assert (p * h).sum(1).abs().max() > 1e-4       # the plain ghat did have a component along h to remove
+
+
+def test_balance_estimate_is_the_captured_share_of_the_episode_specific_target():
+    memory = make_memory()
+    manager = SG_ModuleManager(memory, SyntheticGradientConfig(predictor="probe", n_probes=4, probe_d_model=16,
+                                                                inject_balanced=True), POSITIONS)
+    shapes = memory.sg_shapes()
+    rows = 6
+    shared = {n: torch.randn(1, *s).expand(rows, *s) for n, s in shapes.items()}
+    specific = {n: torch.randn(rows, *s) for n, s in shapes.items()}
+    target = {n: shared[n] + specific[n] for n in shapes}
+    data = SimpleNamespace(boundary=torch.tensor([True] * 4 + [False] * 2), position=torch.tensor([2, 2, 2, 2, 0, 0]))
+
+    def rho_after(pred) -> float:
+        manager.rho.zero_()
+        manager._accumulate_balance(data, pred, target)
+        manager.end_batch()
+        return manager.rho[2].item() / 0.05                # one EMA step from 0: the batch estimate
+
+    assert rho_after(target) == pytest.approx(1.0, abs=1e-5)
+    assert rho_after({n: shared[n] + 0.3 * specific[n] for n in shapes}) == pytest.approx(0.3, abs=1e-4)
+    assert rho_after(shared) == pytest.approx(0.0, abs=1e-5)  # the shared part alone captures nothing specific
+
+
+class HostBlock(nn.Module):
+    """Like MAL_Block: holds the memory as `mem` and owns the write lr gate."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.mem = make_memory()
+        self.lr_proj = nn.Sequential(nn.Linear(D, 1), nn.Sigmoid())
+
+
+def run_gate_episode(mode: str) -> tuple[HostBlock, SyntheticGradientExtension]:
+    """Two windows of two chunks through the extension's hooks, as EpisodeTrainer.iter calls them."""
+    torch.manual_seed(0)
+    host = HostBlock()
+    extension = SyntheticGradientExtension(dataclasses.replace(PREDICTORS["probe"], gate_grads=mode))
+    trainer = SimpleNamespace(model=host, train_config=SimpleNamespace(device="cpu"),
+                              env_config=SimpleNamespace(max_ep_len=50), model_config=SimpleNamespace(context_len=5))
+    extension.attach(trainer)
+    manager = extension._managers()[0]
+    with torch.no_grad():
+        for p in manager.predictor.parameters():
+            p.add_(0.1 * torch.randn_like(p))
+        manager.g_scale.fill_(1.0)
+
+    host.mem.reset_state(B)
+    extension.before_batch(trainer)
+    for window in range(2):
+        for _ in range(2):
+            extension.before_chunk(trainer)
+            x, k, v = (torch.randn(B, T, D) for _ in range(3))
+            host.mem.write(x, k, v, host.lr_proj(x))
+        loss = host.mem(torch.randn(B, T, D)).pow(2).mean()
+        extension.modify_loss(trainer, loss, is_episode_end=window == 1).backward()
+        extension.post_backward(trainer)
+        host.mem.detach_state()
+    return host, extension
+
+
+def test_gate_grads_block_removes_exactly_the_injected_part():
+    logged_host, logged = run_gate_episode("log")
+    blocked_host, blocked = run_gate_episode("block")
+    gate_names = {name for name, _ in logged_host.named_parameters() if "retain_proj" in name or "lr_proj" in name}
+    assert len(gate_names) == 6                         # m_retain, s_retain, lr: weight and bias each
+
+    injected = dict(zip([n for n, p in logged_host.named_parameters() if n in gate_names], logged.batch_gate_grads))
+    assert all(g.abs().sum() > 0 for g in injected.values())
+    for (name, p_log), (_, p_block) in zip(logged_host.named_parameters(), blocked_host.named_parameters()):
+        if p_log.grad is None:
+            continue
+        expected = p_log.grad - injected[name] if name in gate_names else p_log.grad    # other parameters untouched
+        assert torch.allclose(p_block.grad, expected, atol=1e-7), name
+
+    metrics = logged.metrics.read("")
+    assert metrics["gate_grad_injected"] > 0 and metrics["gate_grad_task"] > 0
+
+
+def test_gate_grads_log_leaves_predictor_targets_unchanged():
+    """The extra autograd.grad for the gate gradients passes through the attached mid-window state; its target
+    (and hence the predictor's gradient) must be the same as without it."""
+    passed = run_gate_episode("pass")[1]._managers()[0].predictor
+    logged = run_gate_episode("log")[1]._managers()[0].predictor
+    for (name, a), (_, b) in zip(passed.named_parameters(), logged.named_parameters()):
+        assert a.grad is not None and torch.equal(a.grad, b.grad), name
+
+
+@pytest.mark.parametrize("name", ["full", "probe_context", "probe_memory"])
 def test_extension_checkpoint_round_trip(name):
     def attached(seed: int) -> SyntheticGradientExtension:
         extension = SyntheticGradientExtension(PREDICTORS[name])

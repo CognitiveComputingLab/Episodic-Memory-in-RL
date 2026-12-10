@@ -29,6 +29,10 @@ class SG_Trackable(ABC):
         """Call at chunk start: the carried state, set up so each tensor's .grad is its SG target after backward."""
         pass
 
+    def sg_gate_parameters(self) -> list[torch.nn.Parameter]:
+        """Parameters that scale every write alike (e.g. retention gates). Empty if there are none."""
+        return []
+
     def peek_sg_context(self) -> Optional[Tensor]:
         """Detached tokens [b, T, d] of the chunk whose writes produced the current state (None if unknown)."""
         return None

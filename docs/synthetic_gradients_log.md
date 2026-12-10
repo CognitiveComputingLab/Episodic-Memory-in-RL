@@ -58,6 +58,10 @@ The manager and extension are in `trainers/EpisodeTrainer/SyntheticGradientExten
   - The probe predictor only: `n_probes` (16), `probe_d_model`, `probe_layers`, `probe_context` (cross-attention to the context) and `probe_out_norm` (read with the output norm, default True).
   - `predictor_lr` (1e-3) is the step size of the predictor's optimiser.
   - `injection_scale` (1.0) multiplies the surrogate in the *model's* loss. **It is also the bootstrapping discount:** each window's targets contain the next boundary's injected ĝ, so credit k cuts ahead is weighted by `injection_scale`^k. The separate, never-wired `bootstrapping_discount` field was removed.
+  - Injection options (2026-12-09), all off by default:
+    - `injection_warmup` and `injection_ramp`: injection is 0 for the warm-up, then ramps linearly to `injection_scale`, logged as `sg/injection_scale`.
+    - `inject_centred`: inject ĝ minus its batch mean.
+    - `gate_grads` ("pass", "log" or "block"): log, and with "block" remove, the surrogate's gradient on the write gates. The gates are `SG_Trackable.sg_gate_parameters()` plus the host block's `lr_proj`, found by `write_gate_parameters()`.
 - **Predictor contract (`SG_Predictor`):** `forward(state, context, context_mask)` → ĝ per state tensor, soft-clamped by `5 * tanh(· / 5)`, in `g_scale` units. No predictor normalises the state per sample; see the 2026-12-02 entry for why.
 - **`FullStatePredictor` (`"full"`):** flattens the state and applies an MLP 2P → 32 → GELU → 2P. The last layer is zero-initialised, so ĝ = 0 at the start. About 1.09M parameters. It ignores the context.
 - **`ProbePredictor` (`"probe"`):** ĝ = ∇_h Σ_i ⟨M_h(p_i), u_i⟩. See [`sg_scalable_predictor_plan.md`](sg_scalable_predictor_plan.md).
@@ -70,7 +74,7 @@ The manager and extension are in `trainers/EpisodeTrainer/SyntheticGradientExten
   - Per training step it is slower at this size (about 190 GPU kernels against 23). At larger sizes both predictors cost O(rows × P), because ĝ and its loss are P-sized; see the 2026-12-08 entry.
 - **Using the SG:** at the end of every non-final window, the loss gets an added surrogate `injection_scale * g_scale[pos] * <h, ĝ(h.detach(), ctx)>`. Here h is the boundary state, which starts chunk `pos`, and ctx is the tokens written by the last chunk. Backprop of this injects ĝ as dL_future/dh.
 - **Targets and context:** at the start of every chunk, `track_state()` records:
-  - the state, via `get_trackable()`, so that each tensor's `.grad` is its target after backward;
+  - the state, via `get_trackable()`, so that each tensor's `.grad` is its target after backward. Attached states (W_0, mid-window) are first rebound to identity nodes (`view_as`), so the target is the **partial** derivative with respect to that part of the state, the same as a boundary leaf gets. Without this, the momentum's `.grad` also collected the path through the memory computed from it (2026-12-08 ground-truth entry);
   - its chunk position;
   - a boundary flag: no `grad_fn` means the state crossed a cut;
   - its context: the tokens that produced it. `TitansMemory.write` stashes its `x` when `sg_track` is set and in training mode. `take_sg_context()` hands the tokens over and clears the stash, and `future_loss` reads the same tokens with `peek_sg_context()`.
@@ -459,6 +463,601 @@ The same seed gives the same initialisation and data order, so a paired comparis
 
 **Follow-ups.** Updated in Section 5.
 
+### 2026-12-08 — Ground-truth oracle; bug: momentum targets on attached states double-counted the memory gradient
+
+**Method.** New script `experiments/sg_ground_truth.py`.
+- It trains a c50 arm exactly as `xmaze_c50.py` does, with wandb off.
+- At chosen batches it pauses, saving and restoring every RNG, and measures on 8 fixed batches. It runs three passes with the same per-window loss:
+
+| Pass | Gradient at each chunk start k |
+|---|---|
+| true | full BPTT: **G** |
+| local | cut, nothing injected (what `no_sg` gets): **L** |
+| sg | cut, ĝ injected: the training target **T** |
+
+- It also records the prediction **H** = `g_scale` × ĝ, and **F** = G − L, the credit from beyond the window.
+- Metrics, per chunk position: how much of each quantity's energy the cue explains, cosines (row-wise, and for the cue-1 − cue-0 difference of means), and the cue separation of the state itself (`state_cue_sep`).
+
+**Data fact.** The c50 dataset has only **2 distinct episodes**: one per cue, with identical length (51) and identical actions except the turn at t = 50.
+- The cue is a one-hot in observation channels 0–1 at t = 0 only.
+- So every difference between episodes is the cue, and the "episode-specific" part measured in v3 is exactly the cue-dependent part.
+- With `context_len=5` and `detach_every=2`, the decision (t = 50) is chunk 10, a window by itself. The cue is in chunk 0, and the cuts are at chunks 2, 4, 6, 8 and 10.
+
+**Bug found** (pre-existing since the extension was written; affects every SG run v1–v3).
+- **The cause.** At a chunk start the memory is computed *from* the momentum (`memory = m_retain * memory + momentum`).
+  - For an *attached* tracked state (W_0 and every mid-window state, about half the training rows), `retain_grad()` on the momentum returned the total derivative, *including the path through the memory* tracked at the same chunk start.
+  - Boundary states are fresh leaves, so they got the correct partial derivatives.
+- **How it showed.** At position 10 (nothing follows) the oracle gave `G_mom == G_mem` exactly, while `L_mom = 0`.
+- **The consequence.** The inner rows' momentum targets were about true + the memory gradient. The predictor has no position input, so it learnt a mixture, and at the cuts it injected the memory gradient a second time through the momentum.
+- **The fix.** In `TitansMemory.get_trackable`, attached tensors are rebound to identity nodes (`view_as`) before `retain_grad()`. The model's own gradients are unchanged.
+- **The test.** `test_targets_are_partial_derivatives_whether_or_not_the_state_is_attached`; it fails without the fix.
+- **Status.** All earlier SG results (v1–v3) were trained with contaminated inner-row momentum targets. Oracle results from before the fix are kept in `results/sg_ground_truth/pre_fix/`.
+
+**Result (with the fix).** 5 runs, 4000 batches each, measured at 10 points on 8 fixed batches (512 episodes). Positions 2, 6 and 10 are representative.
+
+| Run | Outcome | `state_cue_sep` (pos 2 / 6 / 10) over training | `cue_frac_H` at pos 10, batches 250 / 1000 / 2000 |
+|---|---|---|---|
+| probe s0 | solved (~1000) | **stable**: 0.012–0.016 / 0.015–0.020 / 0.021–0.026 | 0.96 / 0.87 / 0.97 |
+| probe s1 | failed | **collapses about 100×**: 0.006→0.0002 / 0.007→0.0002 / 0.010→0.0002 | 4e-5 / 1e-5 / 3e-6 |
+| probe s2 | failed | **collapses**: 0.031→0.0001 / 0.034→0.0001 / 0.035→0.0001 | 0.004 / 3e-4 / 4e-4 |
+| probe s2, `injection_scale=0` (`no_sg` dynamics) | solved (~3500) | **stable**: ~0.012 / ~0.022 / ~0.027 | 0.08 / 0.99 / 0.99 |
+| full s1 | failed (it had solved before the fix) | dips, then 0.02–0.05; `cue_frac_H` ≈ 1e-15: the full predictor's output ignores its input | — |
+
+- **Credit across the cuts exists and is almost entirely the cue.** From about batch 250 in every run, the true gradient at every cut is 80–100% cue-dependent (`cue_frac_G`). Nearly all of it comes from beyond the window (`F_frac` ≈ 1).
+- **At the last cut (position 10) the target is exact** (`cos_T_G` = 1: no bootstrapping there). Its cue share is about 0.99, and there are only 2 distinct inputs.
+  - Succeeding runs fit it (s0: cue cosine about 0.93; `injection_scale=0`: about 0.85).
+  - Failing runs never do (`cue_frac_H` about 1e-5).
+- **In failing runs the injected ĝ is as large as the truth but points the wrong way.**
+  - Its size is `H_over_G` 0.1–1.5, yet its cue share is about 1e-5. It is almost entirely a direction *shared by both cues*, while the truth has almost no shared part (`cue_frac_G` ≈ 1).
+  - The bootstrapped targets are the same: `cue_frac_T` about 1e-4–1e-8.
+- **The SG actively erases the cue from memory.**
+  - With ĝ injected, the cue separation of the memory state collapses about 100× over training (s1, s2).
+  - With the same seed and `injection_scale=0`, it stays put and the run solves.
+
+**Diagnosis: a feedback loop.**
+- At the start the cue moves the state by only a few percent, and the zero-initialised predictor first learns the shared component of its targets.
+- Injecting that cue-free ĝ (which has no counterpart in the true gradient) pushes the writes in a way that shrinks the cue separation. The predictor can then distinguish the cues even less, so ĝ stays cue-free.
+- Without a position input, and with discount 1, the shared component can sustain itself through bootstrapping: a shared ĝ at k+1 becomes a shared target at k.
+- Where the predictor picks up the cue part early (s0: cue share 0.69 at position 2 by batch 250), the loop runs the other way and the SG beats `no_sg` (about 1000 batches against about 3500).
+
+**Decision.** Capacity, context and fit quality are not the problem. The problem is the cue-free component that the SG injects early in training. Candidate remedies to test:
+1. inject ĝ centred over the batch at each position (remove the shared part);
+2. warm up: `injection_scale` 0 until the predictor fits the cue part, then ramp it up;
+3. a lower discount, to damp a self-sustaining shared component.
+
+**v4 launched (2026-12-09).**
+- **New config options** in `SyntheticGradientConfig`:
+  - `inject_centred`: inject ĝ minus its batch mean;
+  - `injection_warmup` and `injection_ramp`: the schedule, implemented in `injection_schedule()` and logged as `sg/injection_scale`.
+- **Tests:** 23 pass.
+- **Groups:**
+  - `probe_v4`: the fix only;
+  - `probe_centred_v4`;
+  - `probe_warmup_v4`: injection 0 for 1000 batches, then a linear ramp over 500;
+  - `probe_disc0.5_v4`: `injection_scale` 0.5.
+- **Runs:** each group uses the probe predictor without context, 10 seeds × 5000 batches. The missing baselines follow (`bptt` s8–s9, `no_sg` s9).
+
+### 2026-12-09 — v4 on c50; where SG starts to fail (corridor sweep); the c11 failure is the shared push acting through the write gates
+
+**v4 on c50 (partial: seeds 0–2 complete when the queue was cancelled for the sweep).**
+
+Batches to solve; ✗ means not solved.
+
+| Arm | s0 | s1 | s2 |
+|---|---|---|---|
+| `probe_v4` (the fix only) | 1206 | ✗ | ✗ |
+| `probe_warmup_v4` | 3443 | ✗ | ✗ |
+| `probe_disc0.5_v4` | 1758 | ✗ | ✗ |
+| **`probe_centred_v4`** | 1199 | **4633** | **1825** |
+| *`no_sg`* | *1899* | *(0.0127)* | *3354* |
+
+- **Centred injection is the only SG variant that solved s1 and s2.** On s2 it beat `no_sg` by about 1500 batches.
+- **A caution for centred:** s1 had a transient `state_in` spike to 77 at batch 4901, after it had solved; it recovered.
+- **The `state_in` jump** (to about 0.033) happens in successful runs too, usually at the breakthrough. In `probe_warmup_v4` all three seeds jump exactly when injection ramps up (batches 1000–1500), so the jump is a change in how hard the memory writes, and the injected ĝ can trigger it. See below for what it is.
+
+**Corridor sweep** (`experiments/xmaze_sg_sweep.py`, project `xmaze_sg_sweep`): 2000 batches, `detach_every=1`, seeds 0–4.
+
+Batches to solve:
+
+| Setting | Arm | s0 | s1 | s2 | s3 | s4 |
+|---|---|---|---|---|---|---|
+| corridor 6 (7 steps, 2 chunks, **1 cut**) | `bptt` | 1210 | 1277 | 833 | 884 | 1327 |
+| | `no_sg` | 1178 | 1468 | 963 | 929 | 1362 |
+| | `probe_v4` | 1241 | 1540 | 927 | 915 | 1539 |
+| corridor 11 (12 steps, 3 chunks, **2 cuts**) | `bptt` | 1129 | 1217 | 774 | 829 | 1263 |
+| | `no_sg` | 1207 | 1407 | 839 | 908 | 1430 |
+| | `probe_v4` | 1212 | 1252 | 778 | 848 | **✗** (stuck at ln 2/12) |
+
+- **`bptt` solve time does not depend on corridor length** (6, 11, and about 600 at c50).
+- **With 1–2 cuts, truncation costs little.** `no_sg` is only about 5–15% slower than `bptt`, and the seed matters more than the arm.
+- **The SG neither helps nor hurts, except that it fails corridor 11, s4,** where both baselines solve.
+- **The transition** (where `no_sg` starts failing) lies between 2 cuts (corridor 11, `no_sg` 5/5) and 5 cuts (c50, `no_sg` 4/9).
+
+**Oracle on the corridor-11 failure.**
+- **Oracle changes:**
+  - `experiments/sg_ground_truth.py` now takes `--experiment <module> --index <i>`.
+  - It also records each write's mean gates: `gate_m` (memory retention), `gate_s` (momentum retention) and `gate_lr` (the per-token write step from `MAL_Block.lr_proj`).
+- **Runs:** measured every 100 batches on
+  - `probe_v4` corridor 11, s4 (the failure);
+  - the same seed with `injection_scale=0` (`no_sg` dynamics; solves at about 850);
+  - `probe_v4` corridor 11, s0 (solves at 1212);
+  - `probe_v4` corridor 6, s4.
+- **Geometry:** corridor 11 has positions 0 (W_0), 1 and 2, with cuts at 1 and 2. Position 2's target is exact. Chunk 0's write stores the cue, and the 2-step last chunk (6 tokens < `mini_batch_size` 15) never writes.
+
+**Result.**
+- **The true gradient at both cuts is about 100% cue-dependent** from batch 100 in every run, so its batch mean is about 0.
+- **In the failure, ĝ is about as large as the truth** (`H_over_G` 0.8–1.5), **but almost entirely shared:** its cue share falls from about 0.4 (batches 100–300) to about 0.04 (batch 400) and about 1e-6 (batch 2000). That happens even at position 2, where the target is exact.
+- **The shared push drives the write gates.** For chunk 0's write, ∂h₁/∂m_retain = W_0, identical for every episode, so the surrogate's gradient on the gate is ⟨W_0, Σ_b ĝ_b⟩: *only ĝ's batch mean reaches it*. That is exactly the part the truth lacks. Chunk 0's write over training:
+
+| Run | `gate_m` | `gate_lr` | cue separation at position 2 | Outcome |
+|---|---|---|---|---|
+| `probe_v4` s4 | 0.59 → 0.83 → **0.97** | 0.19 → 0.73 (batch 1600) → **0.03** | 0.012 → 0.007 → **0.002** | fails |
+| s4, `injection_scale=0` | about 0.50–0.54, steady | about 0.43, steady | about 0.011, steady | solves (~850) |
+| `probe_v4` s0 | 0.38 → 0.89 | 0.45 → 0.13 | 0.017 → **0.04** | solves (1212) |
+
+- **The failure.** The step size first rises (the `state_in` jump at batches 1600–1700), then collapses to 0.03 while retention goes to 0.97. **The cue-storing write is switched off.** That state is absorbing: no cue in memory, so nothing for the readout to learn or for ĝ to depend on.
+- **The success (s0).** The same kind of push moved the gates in a harmless direction (keep more, write less). ĝ then picked up the cue part (cue share 0.9 at both cuts by batch 600), and cue separation *doubled*: the SG working.
+- **Which way the shared push goes is down to the seed.**
+- **Corridor 6 (1 cut).** The decision reads the state one write after the cue, and cue separation there is about 0.08–0.25, 10× that at corridor 11. ĝ carries almost no cue (cue share about 0.003–0.02), and the gates move (retention about 0.8), yet the run solves. **With 1 cut the SG is not doing the work, and the cue is too strong for the push to erase.** At 2 cuts the cue must survive another write, arrives about 10× weaker, and becomes fragile.
+
+**Diagnosis.**
+- The SG's error is dominated by a shared (episode-independent) component that the true gradient does not have.
+- Parameters that act on every episode alike (the write gates: retention and step size) receive *only* that component.
+- So the injected surrogate applies a spurious force to the gates that the task gradient does not.
+- Depending on the seed it can switch off the cue-storing write, which leaves the model on the memoryless plateau.
+- The same mechanism fits c50, with more writes and an even weaker cue.
+
+**c50 conclusions to date** (5 cuts, `detach_every=2`):
+1. **c50 is the regime where truncation costs:** `bptt` 8/8 at about 600 batches, `no_sg` 4/9 at about 3000.
+2. **Uncentred SG never beat `no_sg`,** whatever the predictor (full or probe), capacity, context conditioning, discount or warm-up. It fails on seeds `no_sg` solves, and the full predictor also diverges.
+3. **The mechanism is the shared ĝ component:** oracle on c50 (cue-free ĝ, cue separation collapses about 100× with injection and not without) and on corridor 11 (acting through the gates).
+4. **Centred injection, which removes the shared push, was the only remedy that worked:** 3/3, n small.
+
+**Changes.**
+- `SG_Trackable.sg_gate_parameters()` (Titans: the retention projections).
+- `write_gate_parameters()` and `SyntheticGradientConfig.gate_grads`:
+  - in `modify_loss`, the surrogate's gradient on the gates is computed with `autograd.grad` and summed over the batch;
+  - "block" subtracts it in `post_backward`;
+  - at the last window, before the optimiser's clip, `sg/gate_grad_injected` and `sg/gate_grad_task` are logged.
+- Test: `test_gate_grads_block_removes_exactly_the_injected_part`. 24 tests pass.
+
+**Corridor 11, 20 seeds** (sweep indices 30–99; seeds 0–4 of `probe_v4` and `no_sg` reused).
+
+| Arm | Solved | Failed seeds (all at the ln 2/12 plateau) | Median batches to solve |
+|---|---|---|---|
+| `no_sg` | **20/20** | — | 1052 |
+| `probe_v4` | 16/20 | s4, s9, s16, s18 | 1148 |
+| `probe_gateblock_v4` | 18/20 | s4, s18 (s9, s16 rescued; s15, s17 slow: 1762, 1831) | 1164 |
+| `probe_centred_v4` | **20/20** | — | 1044 |
+
+- **`gate_grads="log"` does not change training.** A local rerun of `probe_v4` s4 with "log" ended at exactly the original loss (0.0602).
+- **New fact: with `detach_every=1`, the write path gets no task gradient at all.**
+  - `sg/gate_grad_task` is exactly 0 in every run, confirmed locally: total gate gradient = injected, to 0 difference.
+  - The reason: each window is one chunk, and a chunk's write happens after its reads. The state it produces is only read in the next window, behind a cut.
+  - So **every parameter that acts only through writes** (the retention gates, `lr_proj`, `kv_proj`) **is trained by ĝ alone**. With `no_sg` those parameters stay at their initial values, yet the run still solves: at 2 cuts the *untrained* write stores enough of the cue.
+  - At c50 with `detach_every=2`, half the writes (the first chunk of each window) are read inside their window and do get task gradient.
+
+**Conclusions.**
+- **The SG is the only teacher of the write path at `detach_every=1`.** When ĝ's error is a shared push, nothing counterbalances it.
+- **Blocking it on the gates rescues 2 of 4 failures.** The rest (s4, s18) must go through the other write-only parameters (`kv_proj`), which receive the same shared push.
+- **Centring removes the push from all of them** and gives 20/20.
+- **Correction (same day): the solve threshold above was wrong.** A loss of 0.005 measures late fine-tuning confidence. The task is solved, the turn made correctly, once the 50-batch mean loss is below about **0.025** (eval return reaches 0 there). At 0.025 (first batch below):
+
+| Setting | `bptt` | `no_sg` | `probe_centred_v4` | `probe_gateblock_v4` | `probe_v4` |
+|---|---|---|---|---|---|
+| corridor 11 (2 cuts), median | **343** (5/5) | 648 (20/20) | **319** (20/20) | 594 (18/20) | 544 (17/20) |
+| corridor 6 (1 cut), median | 330 | 630 | — | — | 373 (5/5) |
+
+  - **Centred SG solves at almost `bptt` speed** (paired seeds 0–4: 5–12% slower than `bptt`). It is about 2× faster than `no_sg` and faster on all 20 paired seeds. **The SG does carry credit at 2 cuts once its shared error is removed.**
+  - **At 1 cut even uncentred `probe_v4` is close to `bptt`.** The earlier claims that "the SG is not doing the work at 1 cut" and that "centred is indistinguishable from `no_sg`" were artefacts of the 0.005 threshold.
+  - **Use 0.025 for c6/c11** (and, for c50, a cutoff near half its plateau, about 0.006; outcome counts there are unaffected).
+
+**Next.**
+- c50 with `detach_every=1` (10 cuts; the write path is trained only by ĝ, so `no_sg` keeps a random write) and `detach_every=2`.
+- Arms `no_sg`, `bptt` and `probe_centred_v4`, at 2000 batches.
+
+### 2026-12-09 — Context conditioning doesn't remove the shared push; the full predictor carries no cue credit at all
+
+**Question.** Is the shared push *aliasing*: the predictor can't tell W_0 and the cuts apart, so it learns their mean, and bootstrapping keeps that mean alive? Is it absent from the full-state predictor, and if so, why?
+
+**Method.**
+- Two new arms in `experiments/xmaze_sg_sweep.py`:
+  - `probe_context_v4`: the probes cross-attend to the tokens that wrote the state (W_0: the null token only). Corridor 11, 20 seeds, indices 100–119.
+  - `full_v4`: indices 120–139, defined but only seed 4 run, through the oracle (`results/sg_ground_truth/full_v4_c11_d1_s4.json`).
+- Caveat: at cut 1, the context is chunk 0's tokens, which *contain the cue*. So this arm gives the cue as well as the position there. At cut 2 the context is corridor only.
+
+**Result 1: context, corridor 11, 20 seeds** (0.025 cutoff).
+
+| Arm | Solved | Failed seeds | Median batches (solvers) | Early `sg/cos` / `sg/cos_centred` (batches 50–300) |
+|---|---|---|---|---|
+| `probe_v4` | 17/20 | s4, s9, s16 | 544 | 0.60 / 0.71 |
+| `probe_context_v4` | 16/20 | s4, s16, s17, s18 | 431 | 0.59 / 0.73 |
+| `probe_centred_v4` | **20/20** | — | **319** | 0.71 / 0.72 |
+
+- The gap between `cos` and `cos_centred` (the shared error) is unchanged.
+- The failures are mostly the same seeds.
+- Context makes the solvers somewhat faster, but doesn't remove the push.
+
+**Result 2: full-state predictor, c11 s4 oracle** (compared with `probe_v4` s4).
+
+| | `probe_v4` s4 | `full_v4` s4 |
+|---|---|---|
+| ĝ cue fraction at cut 2 (exact target, ~92–99% cue), batches 100–300 | **0.39–0.45** | **≤ 3e-5** |
+| ĝ cue fraction at cut 1 | 0.13–0.20 | ≤ 3e-5 |
+| ĝ cue fraction later | collapses after about batch 400 | ≈ 0 throughout |
+| Chunk-0 write gates at the end (retention / write lr) | 0.97 / **0.03** (write switched off) | 1.00 / **1.00** (write maximal) |
+| Outcome | fails (plateau) | solves late, about batch 1770 (`no_sg` median 648) |
+
+- **The full predictor's ĝ is entirely shared.** It contains no cue information at either cut, at any point.
+- It "succeeds" on s4 because its shared push happens to drive the write gates towards *write harder and retain everything*. The probe's push drives them towards *stop writing*. Neither is credit assignment.
+- **The same holds on c50.**
+  - The existing oracle `full_v3_s1` (a full-predictor success) shows ĝ cue fraction 0.000 at every checkpoint.
+  - Yet the cue separation of the state *grows* (0.01 → 0.04), while in `probe_v3_s1` it collapses (0.007 → 0.0002).
+
+**Conclusions.**
+- **The full predictor's successes so far were luck in the direction of the shared push,** not credit carried across cuts. The earlier explanation ("it sees every weight, so it can see the cue") is wrong in practice.
+- **The probe predictor is the one that does carry cue credit** (39–45% at cut 2 early on c11). That is why centring it gives near-`bptt` speed.
+- **Position or cue context alone doesn't stop the shared component from forming,** so position aliasing (W_0 versus the cuts) is not a sufficient explanation. ĝ's shared part is far larger than the targets' own mean at cut 2: at batch 200, ~0.8|G| against ~0.05|G|. So it is produced inside the predictor/bootstrapping loop, not inherited from the exact targets. The context arm has not been run through the oracle, so where its shared part sits per position is unmeasured.
+
+**Follow-ups.**
+- Oracle on `probe_context_v4` s4 (per-position cue fractions).
+- Train on the cut rows only.
+- Measure the size of ĝ's shared component with bootstrapping off (`injection_scale` as the discount is coupled; decouple it).
+- Add the probe/next-window query alignment metric.
+
+### 2026-12-09 — The shared push comes from the W_0 rows: training on cut rows only gives 20/20 without centring
+
+**Question.** Where does ĝ's shared part come from?
+- (a) **Generalisation from rows whose ĝ is never injected.** At `detach_every=1` the only such rows are W_0's.
+- (b) **The bootstrapping loop.**
+- Also run: the oracle on the context arm, seed 4.
+
+**Changes.**
+- `SyntheticGradientConfig.train_rows` ("all" | "cuts"): "cuts" trains the predictor only on states that crossed a cut.
+- `SyntheticGradientConfig.bootstrap_discount`, decoupled from `injection_scale`. None keeps the old coupled behaviour.
+  - `SG_ModuleManager.future_loss` computes the backprop of the unit-scaled surrogate into the window's tracked states with `autograd.grad`.
+  - It stores `(discount − injection_scale) ×` that backprop on `TrackedState.target_correction`, which `window_data` adds to the target.
+- **Bug found and fixed:** in torch 2.15, `torch.autograd.grad` also fires `retain_grad` hooks.
+  - Any auxiliary `autograd.grad` call therefore adds its gradient into the `.grad` (the predictor target) of every tracked state on its path.
+  - That includes the `gate_grads="log"/"block"` call, whenever an attached mid-window state lies on the path (`detach_every ≥ 2`).
+  - **No completed run was affected.** All gate-grad runs were at `detach_every=1`, where W_0 isn't on the path to the gates; this fits the earlier bit-identical "log" rerun.
+  - Fix: a `grads_preserved(tensors)` context manager that restores `.grad` around both auxiliary calls.
+- Tests (27 pass):
+  - `test_bootstrap_discount_reweights_only_the_injected_part`
+  - `test_train_rows_cuts_ignores_non_cut_rows`
+  - `test_gate_grads_log_leaves_predictor_targets_unchanged`
+  - The first and third fail with the guard disabled.
+- Sweep arms `probe_cuts_v4` and `probe_noboot_v4` (bootstrap discount 0, injection 1), indices 140–179.
+
+**Result: corridor 11, 20 seeds** (0.025 cutoff; early cos = batches 50–300, against each arm's own targets).
+
+| Arm | Solved | Failed seeds | Median batches (solvers) |
+|---|---|---|---|
+| `bptt` (5 seeds) | 5/5 | — | 343 |
+| `probe_centred_v4` | **20/20** | — | **319** |
+| `probe_cuts_v4` | **20/20** | — | 424 |
+| `probe_context_v4` | 16/20 | 4, 16, 17, 18 | 431 |
+| `probe_v4` | 17/20 | 4, 9, 16 | 544 |
+| `probe_gateblock_v4` | 18/20 | 4, 18 | 594 |
+| `probe_noboot_v4` | 18/20 | 1, 4 | 632 |
+| `no_sg` | **20/20** | — | 648 |
+
+**Oracle, seed 4, cut 2.** The target there is exact (no bootstrapping) and about 92–99% cue-dependent. Each cell gives the cue fraction of ĝ / the shared amplitude √(1 − cue fraction)·|H|/|G|.
+
+| Batch | `probe_v4` | `probe_context_v4` | `probe_cuts_v4` | `probe_noboot_v4` | `full_v4` |
+|---|---|---|---|---|---|
+| 100 | 0.39 / 0.44 | 0.15 / 0.49 | 0.55 / 0.45 | 0.70 / 0.30 | 0.00 / 0.22 |
+| 200 | 0.39 / 0.80 | 0.28 / 0.36 | 0.65 / 0.45 | 0.98 / 0.09 | 0.00 / 0.05 |
+| 300 | 0.44 / 0.78 | 0.02 / 0.27 | **0.98 / 0.13** | 0.97 / 0.12 | 0.00 / 0.54 |
+| 400 | 0.04 / 0.15 | 0.00 / 2.11 | **0.92 / 0.27** | 0.97 / 0.11 | 0.00 / 6.87 |
+| Outcome | fails | fails | **solves at 588** | fails | solves at about 1770 |
+
+**Conclusions.**
+- **(a) is the main source.**
+  - The W_0 targets are only 15–21% cue-dependent (batches 100–300 in `probe_v4` s4).
+  - All episodes share the identical input W_0, so the predictor can only fit those targets' mean there.
+  - That mean reaches the cuts through parameters shared by every row: the probes, and the heads' biases (a constant cotangent). The bias route is a hypothesis; it is consistent with context not helping, since no amount of context removes a shared bias.
+  - Dropping the W_0 rows lets ĝ at cut 2 reach 92–98% cue-dependent by batch 300. It **rescues every failure seed** (4, 9, 16, 17, 18) and **gives 20/20**, 1.3× faster than `probe_v4` and 1.5× faster than `no_sg`.
+- **It is a general fix, unlike centring.**
+  - It assumes nothing about the true gradient's mean.
+  - It only stops training on states whose ĝ is never injected: W_0, and at `detach_every ≥ 2` the mid-window states.
+  - It is still about 1.3× slower than centred and `bptt`. At cut 1 early on (batches 100–200), ĝ's shared amplitude is still 0.5–0.7|G| (the bootstrapped residue below).
+- **(b) also contributes, but bootstrapping can't be removed.**
+  - With discount 0, ĝ is almost purely cue-dependent at both cuts: shared amplitude ≤ 0.2 at cut 1 from batch 200.
+  - But the cue credit at cut 1 comes from the decision in chunk 2, which only bootstrapping can carry. So noboot is slow (median 632) and still fails 2 seeds.
+  - Keep bootstrapping; remove the rows that seed the error.
+- **Context:** on seed 4 the context arm's ĝ loses its cue fraction by batch 300, and its shared amplitude reaches 2–4|G| later. Context gives the predictor the means to separate W_0, but gradient descent takes the shared-parameter route anyway.
+
+**Decision.** Use `train_rows="cuts"` for subsequent probe runs (left as an option, not yet the default).
+
+**Follow-ups.**
+- c50 at `detach_every=1` and 2 with `probe_cuts_v4`. At `detach_every=2` this also drops the mid-window rows, and the setting needs the SG.
+- Whether cuts + centring is any faster than centring alone (would centring still be needed at all).
+
+### 2026-12-09 — Cut rows only does not transfer to c50
+
+**Method.** `probe_cuts_v4` was added to `experiments/xmaze_c50.py`: corridor 50, `detach_every=2` (5 cuts), 5000 batches, seeds 0–9. At `detach_every=2` it drops the W_0 rows and the mid-window rows.
+
+**Result.** Solve batch, defined as the first batch where the 50-batch rolling train loss is below 0.006 (about half the ln 2/51 plateau). "—" means not solved within 5000 batches; blank means not run.
+
+| Seed | `bptt` | `no_sg` | `probe_v4` | `probe_centred_v4` | `probe_cuts_v4` |
+|---|---|---|---|---|---|
+| 0 | 1067 | 1965 | 1084 | 1090 | 1974 |
+| 1 | 1064 | — | — | 4628 | — |
+| 2 | 646 | 3708 | — | 1818 | — |
+| 3 | 747 | — | — | 3251 | 4185 |
+| 4 | 1048 | 3605 | — | 2814 | — |
+| 5 | 956 | — | — | 1076 (run crashed at 1307) | — |
+| 6 | 883 | 1341 | | | — |
+| 7 | 986 | 3232 | | | — |
+| 8 | | — | | | 2121 |
+| 9 | | | | | 4045 |
+| **Solved** | 8/8 | 5/9 | 1/6 | **6/6** | 4/10 |
+
+**Conclusions.**
+- **On c50, cut rows only is no better than `no_sg`.**
+  - It solves 4/10 seeds, with no paired advantage: on seeds 0–8 it solves 0, 3 and 8, while `no_sg` solves 0, 2, 4, 6 and 7.
+  - Its solve times (about 2000–4200) are `no_sg`-like.
+  - It is slightly better than `probe_v4` (2/5 against 1/5 on seeds 0–4).
+- **Centring is still the only arm that works on c50.**
+- So dropping the never-injected rows is not enough at 5 cuts. The obvious candidate for the remaining shared error is the bootstrapping chain: on corridor 11 with bootstrapping off, the shared part nearly vanished, and at c50 every cut's target is bootstrapped through up to 4 further cuts. This is unmeasured.
+- The early `sg/cos` / `sg/cos_centred` (batches 100–1000) can't separate the arms: probe_v4 0.68 / 0.60, cuts 0.70 / 0.63, centred 0.61 / 0.65. They are measured against the bootstrapped targets, which are themselves contaminated at c50.
+
+**Next.**
+- Oracle on `probe_cuts_v4` at a seed `no_sg` solves but cuts fails (s2 or s4). Get the per-position cue fraction and shared amplitude of ĝ and of the targets, to see where along the chain the shared part appears.
+
+### 2026-12-10 — Warm-up with bootstrapping on fails (1/10): the bootstrap chain makes the shared part on its own
+
+**Method.** `probe_cuts_warmboot_v4` on c50 (`detach_every=2`), seeds 0–9:
+- `train_rows="cuts"`;
+- injection 0 for 1000 batches, then a linear ramp to 1 over 500;
+- `bootstrap_discount=1` throughout. So the predictor learns the bootstrapped chain while the model trains exactly as `no_sg`.
+
+It is the paired control for `probe_warmup_v4`, whose discount followed the injection, so its warm-up fitted local-only targets. Seeds 8 and 9 stopped at about batch 4480 (the session ended), both still on the plateau.
+
+**Result.**
+- **1/10 solved** (s0 at 2756), against `probe_cuts_v4` 4/10, `no_sg` 5/9 and centred 6/6.
+- It fails on every seed that `no_sg` solves after batch 1000 (s2, s4, s6, s7). During the warm-up the model *is* `no_sg`, so injecting the warmed-up ĝ actively stopped solves that would otherwise have happened.
+
+Per-phase means over seeds. "Cut-target episode-specific share" is `sg/target_centred_frac`, the share of the cut targets' energy that differs between episodes:
+
+| Batches | Episode-specific share: `cuts_warmboot` | Episode-specific share: `cuts` | Episode-specific share: centred | `cuts_warmboot` `cos` / `cos_centred` |
+|---|---|---|---|---|
+| 100–500 | 0.60 | 0.64 | 0.75 | 0.74 / 0.55 |
+| 500–1000 (warmboot: no injection) | **0.40** | 0.42 | 0.78 | 0.65 / 0.51 |
+| 1000–1500 | 0.23 | 0.30 | 0.78 | 0.63 / 0.43 |
+| 1500–2500 | 0.33 | 0.34 | 0.85 | 0.70 / 0.56 |
+
+**Conclusions.**
+- **At 5 cuts the bootstrap chain produces the shared part by itself, with no injection into the model.**
+  - During the warm-up the model is untouched (`no_sg`), so the true gradient at the cuts is the `no_sg` one, almost all cue-dependent on the c50 oracles.
+  - Yet the bootstrapped targets fall from 60% to 40% episode-specific, exactly as in `probe_cuts_v4`, where injection is on.
+  - So the feedback through the model isn't what contaminates the targets at c50. The predictor–target loop does.
+- **This is the classic TD fixed-point error under function approximation.**
+  - TD with a function approximator converges to the fixed point of the *projected* Bellman operator, not the truth.
+  - Its error is bounded by the best approximation error times a factor that grows as the discount approaches 1 (Tsitsiklis & Van Roy, 1997).
+  - Here the predictor can barely represent the cue-dependent part: the states at the cuts are ~1% apart. Its projection keeps the shared part, and with discount 1 over 5 links the error compounds. At 2 cuts (c11) the compounding was mild.
+  - A longer warm-up just lets the chain converge further to that biased fixed point, so injection then delivers a well-fitted shared push. That's why warmboot is worse than plain cuts.
+  - *Confirmed and sharpened by the oracle (below): the chain does not compound gradually; the cue credit fails to enter it at the first link.*
+- **Why centring works at c50:** with centring, the bootstrapped part of every target is the backprop of the *centred* ĝ. So no shared component ever enters the chain, and the targets stay 75–85% episode-specific. Centring removes the mean from the bootstrap as well as from the injection.
+
+**Implications.**
+- The root constraint is **representability: cue separation in the state at the cuts.** It sets the size of the predictor's approximation error, and the chain amplifies that error.
+- That makes the gate-initialisation idea (start memory retention near 0.9) directly relevant. At the current initialisation retention is about 0.59 per chunk, so the cue is about 0.59¹⁰ ≈ 0.005 of its written size by the junction.
+- A discount below 1 shrinks the compounding, at the cost of long-range credit.
+
+**Oracle confirmation** (`probe_cuts_warmboot_v4` s2, batches 0–1000, i.e. all inside the warm-up: nothing injected; `results/sg_ground_truth/probe_cuts_warmboot_v4_s2.json`). There are 11 chunk starts; at `detach_every=2` the cuts are 2, 4, 6, 8 and 10. Position 10 starts the last window, so its target is exact.
+
+| Batch | True gradient G cue fraction (positions 1–9) | Target T cue fraction (positions 1–9) | cos(T, G) (positions 1–9) | Position 10 (exact target): T / ĝ cue fraction | State cue separation |
+|---|---|---|---|---|---|
+| 250 | 0.87–0.91 | ≤ 0.007 | 0.09–0.29 | 0.93 / 0.004 | 0.012–0.030 |
+| 500 | 0.99–1.00 | ≤ 0.0005 | ≈ 0 (−0.007 to 0.03) | 1.00 / 0.0005 | 0.011–0.029 |
+| 1000 | 0.999 | ≤ 0.0002 | ≈ 0 | 1.00 / 0.0006 | 0.011–0.027 |
+
+- **The truth is entirely cue-dependent at every cut, and entirely from beyond the window** (F fraction ≈ 1). **The bootstrapped targets are entirely shared** and, from batch 500, orthogonal to the truth.
+- **The break is at the first link, not gradual compounding.**
+  - At position 10 the target is exact and 93–100% cue-dependent, but ĝ there is ≤ 0.4% cue-dependent, about 0.3–0.6× the truth's size, and all shared.
+  - Cut 8's target bootstraps from that ĝ, so no cue credit ever enters the chain. Every earlier target inherits only the shared part.
+- **Likely why position 10 can't be fit:** one predictor serves 5 cut positions whose states are about 2–3% apart in cue (and similar across positions). Only position 10 has a cue-dependent target; positions 2–8 have shared, bootstrapped ones. Aliased across positions, the MSE-optimal output is close to their common shared part.
+  - This is the TD-aliasing/projection picture: position aliasing between the cuts (not W_0, which `train_rows="cuts"` already removed) plus weak cue separation.
+  - It points to a chunk-position input, alongside better cue separation (the retention initialisation).
+
+### 2026-12-10 — Memory-conditioned probes: the first link now works, but injection still erases the cue (shrinkage imbalance)
+
+**Change.** `SyntheticGradientConfig.probe_memory_conditioning`: a `MemoryConditioning` block runs before `probe_proj`, so the probes can depend on what is in the memory:
+
+    z = z + CrossAttn(LN z, [null; context])     (if probe_context)
+    z = z + read_out(M_h(query(LN z)))           (differentiable in the query, not in h)
+    z = z + SelfAttn(LN z)
+    z = z + FFN(LN z)
+
+- The rest of the predictor is unchanged.
+- Tests (31 pass): the config joins the parametrised zero-start, no-leak and checkpoint tests, plus `test_memory_conditioning_makes_probes_depend_on_the_memory`.
+- Arm `probe_memcond_cuts_v4`: `probe_context=True`, `probe_memory_conditioning=True`, `train_rows="cuts"`. It runs in both `experiments/xmaze_sg_sweep.py` (indices 180–199) and `experiments/xmaze_c50.py`.
+
+**Results.**
+
+| Setting | `probe_memcond_cuts_v4` | `probe_cuts_v4` | Others |
+|---|---|---|---|
+| Corridor 11, 20 seeds (cutoff 0.025) | 20/20, median **395** | 20/20, median 424 | centred 319, `bptt` 343 |
+| Corridor 50, 10 seeds (cutoff 0.006) | 4/10 (s0, s5, s8, s9), median 2356 | 4/10, median 3083 | `no_sg` 5/9, centred 6/6 |
+
+- On corridor 11 it is faster than cuts on 13 of 20 paired seeds. The median paired difference is −29 batches: small, not significant.
+- On corridor 50 it still fails the seeds `no_sg` solves (2, 4, 6, 7).
+
+**Oracle, c50 s2** (`results/sg_ground_truth/probe_memcond_cuts_v4_s2.json`, injection on from the start), against the warmboot run:
+
+| Batch | Position 10: target / ĝ cue fraction | cos(ĝ, G) at position 10 | Cuts 2–8: target cue fraction (max), cos(T, G) (mean) | Cue separation at position 10 | Write lr gate (mean) |
+|---|---|---|---|---|---|
+| 250 | 0.94 / **0.49** | **0.68** | 0.39, **0.32** | 0.049 | 0.33 |
+| 500 | 1.00 / **0.71** | **0.63** | 0.68, **0.34** | 0.036 | 0.28 |
+| 1000 | 1.00 / 0.0005 | 0.005 | 0.001, 0.003 | 0.012 | 0.13 |
+| 1500 | 1.00 / 0.0000 | ≈ 0 | 0.000, 0.001 | 0.003 | 0.15 |
+| *warmboot (no injection), 500–1000* | *1.00 / ≤ 0.0006* | *≈ 0* | *≤ 0.0004, ≈ 0* | *0.027–0.029* | *0.58–0.61* |
+
+- **Memory conditioning fixes the first link.** ĝ at the exact last cut is 49–71% cue-dependent, and cue credit enters the chain: the earlier cuts' targets are now positively aligned with the truth. Without it, nothing cue-dependent ever entered.
+- **Then the old mechanism takes over.** The write lr gate falls from 0.33 to 0.13 while retention rises from 0.75 to 0.95. Cue separation collapses about 16×, from 0.049 to 0.003. Once the cue is gone from the state, ĝ loses its cue part everywhere. In the warmboot run (no injection) the write lr *rises* to 0.6 under the task gradient. So the injection is what turns the write down, as on c11 s4.
+
+**Interpretation: shrinkage imbalance** (hypothesis; seed 2, position 10, batch 250).
+- ĝ ≈ **all of the target's shared part, plus about 28% of its cue part.**
+  - In units of |G|, the shared amplitude is ĝ ≈ 0.28 against the target's 0.24. The cue amplitude is ĝ ≈ 0.27 against the target's 0.97.
+- This is what MSE regression does when the input only weakly reveals the cue. The conditional mean keeps the shared part and shrinks the uncertain, cue-dependent part.
+- So the injected push has roughly the true shared part (a small, real "write less" signal), but only a fraction of the "write the cue" signal that outweighs it in true BPTT. The balance tips, the write is turned down, the cue is erased, and the predictor's input loses the cue. A self-reinforcing collapse.
+- Centring works because it removes the shared part, which restores the balance.
+
+**Proposed general fix: balanced injection.**
+- Inject ĝ_c + ρ·ḡ, where ḡ is ĝ's batch mean at the cut's position and ĝ_c = ĝ − ḡ.
+- ρ = an EMA, per position, of ⟨ĝ_c, T_c⟩ / ‖T_c‖²: the fraction of the target's episode-specific part that ĝ captures, clipped to [0, 1].
+- This scales the shared part down by the same factor as the episode-specific part is shrunk, so ĝ keeps the targets' shared:specific ratio.
+- It is centring when nothing episode-specific is captured (ρ = 0), and plain injection when it all is (ρ = 1). No assumption that the true mean is 0.
+- The bootstrapped part follows it (discount = injection), as with centring.
+
+### 2026-12-10 — Balanced injection: c50 9/10; the oracle shows cue credit reaching every cut and the write turned up
+
+**Change.** `SyntheticGradientConfig.inject_balanced` (an alternative to `inject_centred`; setting both is rejected):
+- **Injection:** ĝ_c + ρ[pos]·ḡ. The bootstrapped part uses the same ĝ.
+- **ρ:** a per-position buffer, starting at 0 (so the run begins centred).
+  - Each batch, `predictor_loss` accumulates ⟨ĝ_c, T_c⟩ and ‖T_c‖² over the cut rows.
+  - `end_batch` updates ρ ← 0.95ρ + 0.05·clamp(num/den, 0, 1).
+  - ρ is checkpointed and logged as `sg/balance_rho`.
+- `centre_per_position` is factored out and shared with the alignment metrics.
+- **Tests:** 33 pass. They check:
+  - ρ = 0 gives centred, ρ = 1 gives plain, and ρ = 0.25 scales only the shared part;
+  - the estimate is 1 when ĝ = T, 0.3 for 30% of the specific part, and 0 for the shared part only.
+
+**Arms** (all on top of `probe_memcond_cuts_v4`):
+- `probe_memcond_balanced_v4`
+- `probe_memcond_balanced_warm_v4`: bootstrapping on and injection off for a warm-up, then a ramp.
+  - c50: warm-up 1000, ramp 500. c11: warm-up 200, ramp 100.
+  - Indices: c11 sweep 200–219 / 220–239. c50 balanced = 9 + 11·seed, warm = 10 + 11·seed.
+
+**Results.**
+
+| Setting | balanced | balanced + warm | memcond_cuts | centred (no memcond) | others |
+|---|---|---|---|---|---|
+| Corridor 11, 20 seeds (cutoff 0.025) | 20/20, median **348** | 20/20, median 388 | 20/20, 395 | 20/20, 319 | `bptt` 343, `no_sg` 648 |
+| Corridor 50, 10 seeds (cutoff 0.006) | **9/10** (all but s3), median 2206 | 4/10 (s0, s2, s4, s7), median 2456 | 4/10, 2356 | 6/6 (s0–5), 2316 | `bptt` 8/8 971, `no_sg` 5/9 3232 |
+
+- **c11, paired by seed:**
+  - balanced is faster than memcond_cuts on 16/20 (median −48 batches);
+  - it is slower than centred on 15/20 (median +24);
+  - the warm start is slower than balanced on 18/20 (median +40).
+- **c50:**
+  - balanced solves every seed that `no_sg` solves, plus 1, 5, 8 and 9. Its only failure, s3, is also a `no_sg` failure, but centred solved it (3251).
+  - On the six seeds shared with centred: balanced is faster on s1 (2814 vs 4628), s2 (978 vs 1818) and s4; about equal on s0; slower on s5; and fails s3.
+  - So balanced is **at least as good as centring** here, but not yet shown to be better. The clean control, memcond_cuts + centred, has not been run.
+  - Still about 2.3× slower than `bptt`.
+- **ρ (`sg/balance_rho`, mean over the cut rows):**
+  - c50 balanced: median 0.41 at batch 100, then 0.56–0.60 at 250–500, 0.42 at 1000, and 0.60 → 0.71 later. Per seed, from 0.04 to 0.87. s6 sat low (0.04–0.33) and still solved, at 4132.
+  - c11: 0.35 at batch 50, 0.74 at 200, then 0.5–0.6.
+  - So ρ settles well away from both 0 (centred) and 1 (plain). ρ does not predict which seeds fail: s3 had about 0.5.
+- **Warm start hurts on c50 again** (4/10, as warmboot 1/10 did before). Before injection begins, ρ is already 0.4–0.6, so calibration was not the bottleneck. The likely cost is 1000 batches of `no_sg`-like dynamics during the warm-up.
+
+**Oracle, c50 s2** (`results/sg_ground_truth/probe_memcond_balanced_v4_s2.json`; this run solved at 978). Each cell is ĝ cue fraction / cos(ĝ, G):
+
+| Batch | Gates (retention / write lr) | Cue separation (position 2) | Position 2 | Position 4 | Position 6 | Position 8 | Position 10 |
+|---|---|---|---|---|---|---|---|
+| 250 | 0.78 / 0.34 | 0.010 | 0.04 / 0.00 | 0.12 / −0.01 | 0.40 / 0.03 | 0.42 / 0.10 | 0.58 / **0.76** |
+| 500 | 0.83 / 0.38 | 0.007 | 0.55 / **0.38** | 0.90 / **0.55** | 0.92 / **0.63** | 0.94 / **0.51** | 0.91 / **0.70** |
+| 1000 | 0.92 / **0.59** | **0.198** | 0.61 / 0.18 | 0.67 / 0.23 | 0.64 / 0.30 | 0.57 / 0.30 | 0.57 / 0.65 |
+| 1500 | 0.94 / 0.52 | 0.109 | 0.62 / 0.49 | 0.72 / 0.57 | 0.78 / 0.62 | 0.83 / 0.68 | 0.75 / 0.71 |
+| *memcond_cuts s2, 1000* | *0.87 / 0.11* | *0.003* | *0.00 / −0.01* | *0.00 / −0.01* | *0.00 / 0.00* | *0.00 / 0.00* | *0.00 / 0.01* |
+
+- **The chain now carries credit end to end.** By batch 500, ĝ at every cut is 55–94% cue-dependent and positively aligned with the true gradient, cos 0.38–0.70. Before this, nothing beyond the last cut ever exceeded cos 0.23.
+- **The write gate goes the other way.** The write lr rises from 0.34 to 0.59 rather than falling from 0.33 to 0.13, and cue separation grows about 20× (0.010 → 0.198) rather than collapsing. This confirms the shrinkage-imbalance hypothesis for this seed: with the shared push scaled to match what ĝ captures, the "write the cue" signal outweighs the "write less" one.
+
+### 2026-12-10 — Full-predictor divergence: ĝ points against the state; injecting it orthogonally to the state fixes it (0/10 diverge, from 9/10)
+
+**Question.** The full predictor still crashed (v2/v3: 3/5 on c50). Is it a scaling problem, and does it still happen after the v4 fixes?
+
+**Reproduction.**
+- `full_v4` on c50: `SyntheticGradientConfig(predictor="full")`, defaults otherwise.
+- **9/10 diverge** (non-finite loss at batches 986–4491). Only s0 survives (it solved at 1336).
+
+**Method.** New committed tool `experiments/sg_write_trace.py`:
+- It replays a c50 arm deterministically, with wandb off. Its losses match the wandb run exactly.
+- Per batch it records:
+  - the write gates;
+  - the inner after/before ratio;
+  - state norms;
+  - the gradient norm per parameter group, from the window loss and from the injected surrogate separately;
+  - cos(ĝ, h) at injection, and the share of ĝ entries at the clamp.
+- Traces in `results/sg_write_trace/`.
+
+**Result: the failure path, full_v4 s2/s3** (`probe_v4` s2 for reference). Each cell is s2 / s3; ranges are over the last ~200 batches before the crash.
+
+| | full s2 / s3 | probe s2 |
+|---|---|---|
+| Momentum retention s_ret | **0.999 / 0.998** | 0.66–0.83 |
+| Memory retention m_ret | **0.01** / **0.999** | 0.70–0.77 |
+| cos(ĝ, h) at injection | **−0.12 to −0.15 / −0.1 to −0.2** | ≈ 0 (±0.004) |
+| ĝ entries at the ±5 clamp | 50% / 50–99% | ~1% |
+| Injected / task gradient norm on the retention gates | 10³–10⁴ / 10⁴–10⁶ | 30–700 |
+| Memory-state norm | 2 → 12, then 92 / 8 → 11, then 10⁵ | 1.2–2.6 |
+| Inner after/before ratio | < 1 until the last ~10 batches / **> 1 from batch ~800** | 0.8–0.99 |
+
+- **The chain of events:**
+  1. The full predictor learns a ĝ that **points against the state h**. A cosine of −0.1 to −0.2 is very large in 16.7k dimensions.
+  2. The surrogate ⟨h, ĝ⟩ is linear in h, so injecting this ĝ rewards growing the memory (Lesson 1, the 2026-12-02 failure in a new form).
+  3. The retention gates take the push, since the injected gradient on them is 10³× or more the task gradient. Momentum retention goes to 1 and memory retention to 0 or 1. Either way the memory becomes an undamped integrator, and its norm grows.
+  4. That grows the inner-loop curvature until writes overshoot (the 2026-12-03 mechanism), and the run diverges.
+- **The bootstrapping makes it self-reinforcing.**
+  - With retention at 1, the window Jacobian has eigenvalues ≥ 1. The target recursion T_k = local + Jᵀĝ_{k+1} then has no contraction: targets climb to 10–25× `g_scale` and ĝ sits at the clamp.
+  - In TD terms, discount × spectral radius ≥ 1. The predictor drives the model into the regime where its own targets diverge.
+- **So "scaling" is the symptom, not the cause.** `g_scale` lags escalating targets (it can rise only about 1% per batch), and ĝ saturates. But the per-position `g_scale` of v2 never stopped it. The cause is a **direction**: a component of ĝ along h, which nothing in the true gradient bounds.
+- The probe predictor is immune because its ĝ lies in the range of the read Jacobian through the output norm. That gives cos(ĝ, h) ≈ 0 with no explicit constraint (Lesson 6). Its injected gradient on the gates is also large (30–700× the task's), so gate dominance alone is not enough: the direction is what matters.
+
+**Candidate fixes**, replayed on s2 and s3 to 2300 batches (both crash at ~2070 without a fix):
+
+| Fix | Diverged | Gates m / s / lr (late) | Inner ratio | Memory norm |
+|---|---|---|---|---|
+| `gate_grads="block"` | 0/2 by 2300 | 0.97–0.98 / 0.95–0.98 / 0.5–0.8 | **1.2–1.9 for 1000+ batches** (writes overshoot) | 9–10 |
+| **ĝ ⟂ h, per tensor** | 0/2 by 2300 | 0.14–0.72 / 0.2–0.88 / 0.5–0.96 | 0.7–0.99 (descent) | 0.5–2.3 |
+
+- Blocking stops the gate push, but the task loss alone still drives retention towards 1. The surrogate still grows the state through every other parameter, so the run stays marginal.
+- The projection removes the push at its source.
+
+**Change.** `SyntheticGradientConfig.inject_orthogonal`:
+- At injection, each state tensor's ĝ has its per-sample component along that tensor removed: `without_component_along(g, h) = g − (⟨g, h⟩/‖h‖²) h`.
+- The injected gradient can rotate the state but not change its size to first order.
+- It applies after centring/balancing, and the bootstrapped part follows it (as with centring). The predictor's training is unchanged.
+- New metric `sg/cos_state`: cos(ĝ, h) on boundary rows, before the projection.
+- Tests: 35 pass. They include `test_orthogonal_injection_removes_only_the_component_along_the_state[full|probe]`, which checks that ⟨injected, h⟩ = 0 per sample and tensor, and that what was removed is a multiple of h.
+- The test helper `injected_gradient` now differentiates with respect to independent state leaves (a boundary state), so each gradient is that tensor's own ĝ.
+
+**Result: c50, 10 seeds × 5000 batches.**
+
+| Arm | Diverged | Solved and held (final loss < 0.006) | `sg/cos_state` (run mean) |
+|---|---|---|---|
+| `full_v4` | **9/10** | 1 (s0; s1 crossed at 4367, then diverged at 4491) | — |
+| `full_orth_v4` | **0/10** | 1 (s3, at 4986) | −0.02 to −0.075 on every seed |
+| `no_sg` | 0/9 | 4 (s0, s2, s4, s7) | — |
+
+- **Stability is solved.** Max `state_in` is 0.009–0.04, against 0.5–10²³ before.
+- **The full predictor is still harmful.** It fails the seeds `no_sg` solves.
+  - It carries no cue credit (2026-12-09), so all it injects is a shared push, now without its growth component.
+  - It still *learns* the anti-aligned direction (`cos_state` < 0 on every seed); the projection only stops it being injected.
+  - The probe fixes that made SG useful (cut rows, memory conditioning, balanced injection) were never applied to the full predictor. With no cue part, balanced injection would reduce to centring, so at best the full predictor would match `no_sg`.
+
+### 2026-12-10 — Why the full predictor carries almost no cue: it sees the cue, but as a tiny input direction it never amplifies
+
+**Method.** A replay of `full_orth_v4` s0 (c50, batches 0–1200), looking inside the predictor at injection. The two cues give two groups of identical rows, so between-cue separation is measured at the input h, the hidden pre-activation z, the GELU output, and ĝ. Separation = ‖mean_A − mean_B‖ / RMS.
+
+| Batches | h separation | z / activation separation | ĝ separation | Hidden units with z < −3 |
+|---|---|---|---|---|
+| 150–900 | 0.04–0.08 | 0.003–0.09 | 0.002–0.05 | 0–44% (the layer is alive) |
+| 1050–1200 | 0.10–0.24 | 0.08–0.25 | 0.05–0.24 | 0–27% |
+
+- **The cue does reach the output.** It passes through at about 0.3–1× its input separation, so 1e-5 to 3e-3 of ĝ's energy is cue-dependent. That matches the oracle's `cue_frac_H` for `full_v4_c11_d1_s4`, 0 to 2.7e-3. Earlier entries' "0% cue-dependent" should read "under 0.3%".
+- **The problem is gain.** The cue is 0.01–0.6% of the input energy, but 80–100% of the target's (`cue_frac_G`). Fitting it needs a 20–100× larger gain on one direction among 16.7k than on the shared directions.
+- **Why that gain isn't learnt:**
+  - the first layer's gradient (error ⊗ h) gives a direction a share of the learning signal in proportion to its input energy;
+  - with no position input, the 32 hidden units fit the per-position shared targets, because h varies far more across positions and over training than across cues;
+  - MSE shrinks the barely visible part towards the conditional mean (the shrinkage of the balanced-injection entry).
+- **Contrast with the memory-conditioned probe.** It sees the memory through reads M_h(q) and the output norm: the model's own retrieval function, trained to make the cue retrievable, with the shared magnitude normalised away. That view amplifies the cue, hence 49–71% cue-dependent ĝ at the last cut.
+- **`full_v3_s1`'s `cue_frac_H` ≈ 1e-15** (positions 6 and 10, from batch 1500) is not typical. It follows an escalation burst at batch 1000 (`H_over_G` 48). Outputs identical to machine precision suggest the hidden layer went dead for those inputs in that run (unverified).
+- **Untested idea:** centre the full predictor's input per chunk position over the batch. On c50 the remainder is almost exactly the cue. But it is a batch statistic, and input normalisation was removed earlier for stability.
+
 ---
 
 ## 4. Lessons and design principles (for the write-up)
@@ -479,6 +1078,15 @@ The same seed gives the same initialisation and data order, so a paired comparis
 6. **Constrain the SG's output space; don't just rescale its targets.** On c50, per-position, per-batch target scaling did not stop the full predictor diverging (3/5 runs). The probe predictor's ĝ lies in the range of the read Jacobian and is read through the output norm, and it never diverged (0/11). Structure that removes free directions does more than normalisation (2026-12-08 entry).
 7. **A good target fit is not a useful SG.** With bootstrapped targets, the predictor can fit its targets well, including their episode-specific part (`cos_centred` 0.5–0.9 on c50), and still not help, because the targets are largely its own downstream predictions. Judge an SG against the true full-BPTT gradient, not against its training targets.
 8. **Training is deterministic per seed.** The same seed and config reproduce a run exactly, including when and how it diverges. Compare arms paired by seed, and never rerun an unchanged arm on seeds it has already done.
+9. **Global parameters only see the SG's batch mean.** A parameter that acts on every episode alike, such as a write gate, receives ⟨∂h/∂θ, Σ_b ĝ_b⟩ from the surrogate. When the true gradient is episode-specific (its mean is about 0), the SG's shared error is the *only* signal those parameters get from the surrogate, and it can drive them anywhere, for example switching off the write that stores the cue (2026-12-09 entry).
+10. **Know which parameters get any task gradient under truncation.** At `detach_every=1` the write path gets none: the SG is its only teacher, and `no_sg` leaves it at its initial values.
+11. **Check that a setting needs the SG before crediting it.** At 1–2 cuts, `no_sg` matches `bptt`, so "the SG matches `bptt`" there says nothing about the SG.
+12. **Train the predictor only where its output is used.** Rows whose ĝ is never injected (W_0, mid-window states) still shape the parameters every row shares. A row with an input common to all episodes (W_0) teaches a constant, and that constant leaks into the cuts as a shared push. Dropping those rows fixed the corridor-11 failures without centring (2026-12-09).
+13. **`torch.autograd.grad` fires `retain_grad` hooks.** An auxiliary `autograd.grad` call silently adds into the `.grad` of every retained tensor on its path. Wrap such calls in `grads_preserved`.
+14. **A predictor can succeed with no credit at all.** The full predictor's ĝ was under 0.3% cue-dependent in its "successes"; its shared push just happened to point somewhere harmless. Measure against the true gradient before crediting a predictor.
+15. **Inject the parts of ĝ in the proportions the targets have.** An MSE predictor keeps the easy, shared part of its target and shrinks the uncertain, episode-specific part. Injected as is, that over-weights the shared push compared with the true gradient. Scaling the shared part by the fraction of the specific part captured (ρ) restored the balance and took c50 from 4/10 to 9/10, with no assumption that the true mean is 0 (2026-12-10).
+16. **Delaying injection is not neutral.** Warm-ups with injection off cost 1000 batches of `no_sg`-like training, and they hurt on c50 both times (1/10, 4/10) even when the predictor was already good.
+17. **Check the SG's direction against the state it is injected at.** A ĝ with a component along −h makes the linear surrogate reward growing the state. Through gates near 1 that becomes an undamped integrator, and the bootstrapped targets then escalate without bound. Monitor cos(ĝ, h) (`sg/cos_state`). Removing that component at injection (`inject_orthogonal`) took the full predictor from 9/10 to 0/10 diverged (2026-12-10). Normalising the targets treats only the symptom.
 
 ---
 
@@ -493,7 +1101,7 @@ The same seed gives the same initialisation and data order, so a paired comparis
 - [ ] **A descent-guaranteed write.** Evaluate the inner loss after the step, and use `torch.where` to halve the step for samples whose loss rose. Alternatively, use a curvature-normalised (NLMS-style) step. Unlike a fixed `lr_global`, the outer loop can't undo either. Untested.
 - [ ] **Log the inner after/before ratio to wandb** every N steps, as an early warning. It costs one extra memory forward per write.
 - [ ] **Tune the predictor lr** (default 1e-3) over {3e-4, 1e-3, 3e-3}. Choose by `sg_loss`, which is about the unexplained fraction of gradient variance, plus stability and task success. Consider a lower lr for the 16.7k-wide first layer.
-- [ ] **Training-data mismatch in the predictor.** It's trained on every chunk start: W_0, mid-window states with bootstrapped targets, and boundary states. These correspond to different "loss-to-go" horizons. This wasn't the cause of instability (boundary-only training didn't fix it), but it is conceptually inconsistent. *2026-12-08:* target scaling is now per position, but the predictor still has **no position input**. Options: a chunk-position embedding added to the probe tokens, or train only on boundary states.
+- [x] **Training-data mismatch in the predictor.** *Resolved 2026-12-09:* `train_rows="cuts"`. Training on the W_0 rows was the main source of the shared push. Original note: It's trained on every chunk start: W_0, mid-window states with bootstrapped targets, and boundary states. These correspond to different "loss-to-go" horizons. This wasn't the cause of instability (boundary-only training didn't fix it), but it is conceptually inconsistent. *2026-12-08:* target scaling is now per position, but the predictor still has **no position input**. Options: a chunk-position embedding added to the probe tokens, or train only on boundary states.
 - [x] **A testbed where the SG is necessary.** *Done 2026-12-08:* corridor 50 (`experiments/xmaze_c50.py`) gives `bptt` 8/8 and `no_sg` 4/9. Original note: on the tmaze config a no-SG control (`injection_scale=0`) solves 10/10 (2026-12-04 Phase 1 entry). Before comparing predictors, find a config where the control fails and full-BPTT (`detach_every=None`) succeeds. Candidates:
   - `detach_every=1` (two cuts, so the cue must survive two windows of writes; Phase 4);
   - a longer corridor or distractor observations, so default writes overwrite the cue;
@@ -501,10 +1109,26 @@ The same seed gives the same initialisation and data order, so a paired comparis
 - [ ] **No SG arm beats `no_sg` on c50 (main open problem for the SG itself; 2026-12-08 entries).**
   - [x] *Episode-specific fit, measured in v3:* the predictors do fit it (`cos_centred` 0.5–0.9 for probe), so the "loss rewards only the shared part" hypothesis is refuted.
   - [ ] **Ground-truth oracle (next).** At checkpoints of an SG run, compute the true total-loss gradient at each cut (full BPTT on the same batch and weights). Compare ĝ and the bootstrapped target with it per chunk position, and cue-conditionally (the cue-A − cue-B difference of means). This shows whether any cue credit reaches the early cuts, and whether the targets, the predictor or neither is at fault. If the true early-cut gradient is itself tiny before breakthrough, that would also explain why `no_sg` does as well.
+- [x] **The shared ĝ component acting through the write path (2026-12-09).** Corridor 11, 20 seeds, loss cutoff 0.025:
+  - `probe_v4` 17/20, gate blocking 18/20, centred 20/20.
+  - Centred is about `bptt` speed and about 2× faster than `no_sg`.
+  - At `detach_every=1` the write path is trained by ĝ alone.
+- [ ] **A general replacement for centring.** *2026-12-09: `train_rows="cuts"` gets 20/20 on corridor 11 with no assumption about the mean, at about 1.3× centred's solve time. On c50 (5 cuts) it gets 4/10, about `no_sg`; centring still 6/6.* *2026-12-10: **balanced injection** (`inject_balanced`, with memory-conditioned probes and cut rows) gets 20/20 on c11 (median 348) and 9/10 on c50 (median 2206), with no zero-mean assumption. Still open: the memcond_cuts + centred control, to tell whether ρ > 0 beats centring, and a task with a real shared credit (a nonzero true mean), where centring should fail and balanced should not.* Centring assumes the true gradient's batch mean is about 0 (all credit episode-specific). That holds for a balanced 2-cue T-maze, not in general: shared credit such as "write harder" or "store feature X" is real, imbalanced contexts break it, and it needs aligned batches. Options:
+  - predict ḡ with a separate, conservatively scaled or validated head;
+  - inject the mean only once its fit is good;
+  - keep global parameters on task gradients only.
+- [ ] **A setting where the SG must teach the write:** c50 with `detach_every=1` or 2, comparing `no_sg`, `bptt` and `probe_centred_v4`. Does centred SG beat a frozen or truncation-trained write? Also the `no_sg` transition over `detach_every` 6, 4, 3 and 2.
 - [x] **A probe capacity arm** *(`probe_ctx_big_v3`: 64 probes, `probe_d_model=64`, `probe_layers=2`)*. Not the limit: it fails on the same seeds as the small one, with no better centred fit.
-- [ ] **The full predictor still diverges** (3/5 on c50 v2, with `state_in` about 1e9) despite per-position, per-batch `g_scale`. Drop it as anything but a small-memory baseline, or give it the same structure (project ĝ onto the read Jacobian's range).
+- [x] **The full predictor still diverges** *Resolved 2026-12-10: `inject_orthogonal` (0/10 diverged on c50, from 9/10). The cause was ĝ anti-aligned with the state, not target scaling. It is stable but still harmful (1/10 solved against `no_sg` 4/9), because it carries no cue credit.* Original note: 3/5 on c50 v2, with `state_in` about 1e9, despite per-position, per-batch `g_scale`. Drop it as anything but a small-memory baseline, or give it the same structure (project ĝ onto the read Jacobian's range).
 - [ ] **Probe predictor fit is bimodal across seeds.** *(On c50 v1 this showed as s3/s4 fitting worse than zero; on v2, with the out-norm read, not yet seen.)* 3/10 seeds fit worse than zero, with near-orthogonal, unspread probes and the momentum ĝ worst. Try: a separate probe lr, more trunk layers, or own probes for momentum (plan §9 Q1–2).
 - [ ] **More than one cut.** Only two windows (one SG boundary) have been tested. Multiple cuts make targets bootstrap through several predictors, which is TD-like and has its own divergence risks.
+- [ ] **The probe predictor reads its probes twice (efficiency, for scale).**
+  - `ProbePredictor.forward` runs the memory read once for the trunk's input features (`vmap(read_fn)`, detached). `probe_gradients` then runs the same forward again inside `vjp` to get the pullback for ĝ = Σᵢ Jᵢᵀ uᵢ.
+  - The two passes exist because a `torch.func` pullback can't be returned out of `vmap`, and u has to be computed in between.
+  - One forward would do. Either:
+    - use plain autograd: H = sg(H).requires_grad_(), r = read(H, p), features from r.detach(), then `autograd.grad(r, H, grad_outputs=u, create_graph=True)` once per cotangent. Wrap it in `grads_preserved`: `autograd.grad` fires `retain_grad` hooks (lesson 13).
+    - or compute the trunk and heads inside the per-sample `vmap`, between `vjp` and the pullback.
+  - Not worth it now (16 probes, small MLP memory; the saving is roughly 10–25% of the predictor's own time). With thousands of probes on a larger memory it could matter. Profile first, and keep `test_probe_gradients_match_autograd_for_mlp_memory` as the check.
 - [ ] **Per-token gates.** The retention gates are currently averaged over the chunk's tokens (`mean(dim=1)`); see the TODO in `TitansMemory.write`.
 - [ ] **Multiple inner steps per write**, or a smaller `mini_batch_len`, for a better-conditioned fit. This trades compute and graph depth.
 
@@ -525,11 +1149,16 @@ The same seed gives the same initialisation and data order, so a paired comparis
 | `sg/g_scale` | the EMA of target gradient RMS, averaged over the rows' chunk positions |
 | `sg/g_scale_spread` | max / min of the per-position `g_scale`: the dynamic range one shared scale would have had to cover |
 | `sg/cos`, `sg/cos_centred` | boundary rows only (where ĝ is injected): the mean per-row cosine of ĝ and the target, and the same after subtracting the mean over the batch's boundary rows at the same chunk position. The centred cosine scores only the episode-specific part, which is what credit assignment needs |
+| `sg/cos_state` | boundary rows: the mean cosine between ĝ (before any `inject_*` transform) and the state it is injected at. Negative means injecting ĝ rewards growing the state: the full predictor's divergence path (2026-12-10) |
 | `sg/target_centred_frac` | the share of the boundary target energy that is episode-specific. If it is small, a good `rel_sq_err` says little about usefulness |
 | `sg/probe_cos` | probe predictor only: the mean pairwise cosine between probes. Near 1 means the probes have collapsed |
 | `sg/u_norm`, `sg/u_mom_norm` | probe predictor only: the mean ‖u_i‖ of the memory and momentum cotangents |
 
-**Diagnostic techniques used.** The harnesses were temporary scratch scripts; recreate them from these descriptions.
+**Committed diagnostic tools.**
+- `experiments/sg_ground_truth.py`: the oracle. True, local and SG gradients at each cut, per position and per cue.
+- `experiments/sg_write_trace.py`: a per-batch trace of write gates, inner ratio, state norms, injected vs task gradient per parameter group, and cos(ĝ, h). It replays a run deterministically. `--show` prints a saved trace.
+
+**Diagnostic techniques used.** Apart from the tools above, the harnesses were temporary scratch scripts; recreate them from these descriptions.
 - **Monkeypatched harness.** Wrap `wandb.init` so it reassigns `wandb.log` to a local collector, because `wandb.init` overwrites any earlier patch. Wrap `TitansMemory.write` to log gates, ‖k‖², the write lr, state/momentum norms and the inner after/before ratio. Override `EpisodeTrainConfig` to `do_wandb=False, checkpoint_path=None`.
 - **Exact gradient-path ablation.** In `modify_loss`, compute `autograd.grad(part, params, retain_graph=True)` for one loss component. Subtract it from `.grad` after backward. Gradients are linear, so this removes exactly that path.
 - **Freezing a parameter set.** `requires_grad_(False)` before the optimiser is built.
