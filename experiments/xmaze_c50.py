@@ -25,6 +25,11 @@ Arms:
                          diverge after the v4 fixes? (full_v2/_v3 diverged on 3/5 seeds)
     full_orth_v4         full_v4 injecting ghat minus its component along the state, per tensor: the injected gradient
                          can no longer reward growing the memory (log, 2026-12-10)
+    full_cin_v4          full_orth_v4 with its input centred per chunk position over the batch: the predictor sees only
+                         what differs between episodes (on c50, the cue)
+    full_cin_bal_v4      full_cin_v4 trained on cut rows only, with balanced injection (the probe arms' best setup)
+    <base>_<gate><value> a base arm with a memory gate initialised near a value through its bias (GATE_INIT): m95 / m99
+                         memory retention 0.95 / 0.99, s90 momentum retention 0.9, lr10 write step size 0.1
 Group suffixes in this project:
     (none)  pre-fix runs (2026-12-04 code)
     _v2     after the 2026-12-08 stability fixes (per-position g_scale stepped once per batch, out-norm probe reads)
@@ -66,6 +71,17 @@ ARMS["probe_memcond_balanced_warm_v4"] = (2, dataclasses.replace(
     ARMS["probe_memcond_balanced_v4"][1], injection_warmup=1000, injection_ramp=500, bootstrap_discount=1.0))
 ARMS["full_v4"] = (2, SyntheticGradientConfig(predictor="full"))
 ARMS["full_orth_v4"] = (2, SyntheticGradientConfig(predictor="full", inject_orthogonal=True))
+ARMS["full_cin_v4"] = (2, dataclasses.replace(ARMS["full_orth_v4"][1], full_centre_input=True))
+ARMS["full_cin_bal_v4"] = (2, dataclasses.replace(ARMS["full_cin_v4"][1], train_rows="cuts", inject_balanced=True))
+
+# Gate-initialisation arms: a base arm with the memory gates' biases set so they start near the given value
+# (DTi_Config.gate_init). Every other weight is identical to the base arm's for the same seed.
+GATE_INIT: dict[str, dict[str, float]] = {}
+for base, suffix, gates in [("no_sg", "m95", {"m": 0.95}), ("no_sg", "m99", {"m": 0.99}), ("no_sg", "s90", {"s": 0.9}),
+                            ("no_sg", "lr10", {"lr": 0.1}), ("probe_memcond_balanced_v4", "m95", {"m": 0.95}),
+                            ("full_cin_bal_v4", "m95", {"m": 0.95})]:
+    name = f"{base}_{suffix}"
+    ARMS[name], GATE_INIT[name] = ARMS[base], gates
 
 
 def index_of(arm: str, seed: int) -> int:
@@ -88,6 +104,8 @@ def make_config(index: int) -> RunConfig:
         detach_every=detach_every,
         synthetic_grads=synthetic_grads,
     )
+    if arm in GATE_INIT:
+        config.model = dataclasses.replace(config.model, gate_init=GATE_INIT[arm])
     return config
 
 

@@ -419,6 +419,40 @@ def test_orthogonal_injection_removes_only_the_component_along_the_state(predict
         assert (p * h).sum(1).abs().max() > 1e-4       # the plain ghat did have a component along h to remove
 
 
+def test_full_centre_input_sees_only_what_differs_between_episodes():
+    """With full_centre_input, an offset shared by every episode's state (at the same position) does not change ghat."""
+    def injected(centre: bool, offset: float):
+        memory = make_memory()
+        manager = SG_ModuleManager(memory, SyntheticGradientConfig(predictor="full", full_centre_input=centre), POSITIONS)
+        torch.manual_seed(3)
+        with torch.no_grad():
+            for p in manager.predictor.parameters():
+                p.add_(0.1 * torch.randn_like(p))
+            manager.g_scale.fill_(1.0)
+        memory.reset_state(B)
+        manager.start_episode()
+        manager.track_state()
+        write(memory)
+        memory.detach_state()
+        shift = torch.Generator().manual_seed(7)
+        memory.memory_state = memory.memory_state.apply(lambda t: t + offset * torch.randn(t.shape[1:], generator=shift))
+        state = memory.get_trackable()
+        return torch.autograd.grad(manager.future_loss(), list(state.values()))
+
+    for got, want in zip(injected(True, 1.0), injected(True, 0.0)):
+        assert torch.allclose(got, want, atol=1e-6)
+    assert not all(torch.allclose(a, b, atol=1e-6) for a, b in zip(injected(False, 1.0), injected(False, 0.0)))
+
+    # In training, rows from different chunk positions are centred separately
+    memory = make_memory()
+    manager = SG_ModuleManager(memory, SyntheticGradientConfig(predictor="full", full_centre_input=True), POSITIONS)
+    state = {n: torch.randn(6, *s) + torch.randn(1, *s) for n, s in memory.sg_shapes().items()}
+    position = torch.tensor([0, 0, 0, 2, 2, 2])
+    for t in manager._predictor_input(state, position).values():
+        for k in (0, 2):
+            assert t[position == k].mean(0).abs().max() < 1e-5
+
+
 def test_balance_estimate_is_the_captured_share_of_the_episode_specific_target():
     memory = make_memory()
     manager = SG_ModuleManager(memory, SyntheticGradientConfig(predictor="probe", n_probes=4, probe_d_model=16,

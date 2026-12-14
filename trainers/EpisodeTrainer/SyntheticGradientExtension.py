@@ -129,6 +129,7 @@ class SG_ModuleManager(nn.Module):
         self.inject_centred = config.inject_centred
         self.inject_balanced = config.inject_balanced
         self.inject_orthogonal = config.inject_orthogonal
+        self.centre_input = config.full_centre_input
         self.bootstrap_discount = config.bootstrap_discount     # None: follows injection_scale
         self.train_cuts_only = config.train_rows == "cuts"
 
@@ -177,7 +178,10 @@ class SG_ModuleManager(nn.Module):
         context = self.tracked.peek_sg_context()     # the same tokens the next chunk's track_state will record
         with torch.no_grad():
             # Detach explicitly: torch.func (used by the probe predictor) ignores an outer no_grad
-            ghat = self.predictor({n: t.detach() for n, t in state.items()}, context)
+            rows = next(iter(state.values())).shape[0]
+            inputs = self._predictor_input({n: t.detach() for n, t in state.items()},
+                                           torch.full((rows,), self.position, device=self.g_scale.device))
+            ghat = self.predictor(inputs, context)
             if self.inject_centred or self.inject_balanced:
                 keep = self.rho[self.position].clamp(0, 1) if self.inject_balanced else 0.0   # share of the mean kept
                 ghat = {n: g - (1 - keep) * g.mean(dim=0, keepdim=True) for n, g in ghat.items()}
@@ -188,6 +192,13 @@ class SG_ModuleManager(nn.Module):
         if self.bootstrap_discount is not None and self.bootstrap_discount != self.injection_scale:
             self._reweight_bootstrap(unit, self.bootstrap_discount - self.injection_scale)
         return unit * self.injection_scale
+
+    def _predictor_input(self, state: State, position: Tensor) -> State:
+        """The state as the predictor sees it: with full_centre_input, minus its mean over the rows at the same position."""
+        if not self.centre_input:
+            return state
+        ones = position.new_ones(position.shape, dtype=torch.float32)
+        return {n: centre_per_position(t.flatten(1), position, ones, len(self.g_scale)).view_as(t) for n, t in state.items()}
 
     def _reweight_bootstrap(self, unit: Tensor, weight: float) -> None:
         """The backward of injection_scale * unit puts injection_scale x (ghat's backprop) into this window's targets.
@@ -237,7 +248,7 @@ class SG_ModuleManager(nn.Module):
             scale = self.g_scale[data.position]                         # [rows]
 
         target = {n: t / scale.view(-1, *[1] * (t.dim() - 1)) for n, t in data.target.items()}
-        pred = self.predictor(data.state, data.context, data.context_mask)
+        pred = self.predictor(self._predictor_input(data.state, data.position), data.context, data.context_mask)
         # MSE, not Huber: the synthetic gradient must estimate the conditional *mean* gradient.
         # Huber regresses towards a median on heavy-tailed targets, biasing/shrinking the large components.
         sq_err = {n: (pred[n] - target[n]).pow(2) for n in pred}

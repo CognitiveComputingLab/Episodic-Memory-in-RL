@@ -1056,7 +1056,199 @@ Per-phase means over seeds. "Cut-target episode-specific share" is `sg/target_ce
   - MSE shrinks the barely visible part towards the conditional mean (the shrinkage of the balanced-injection entry).
 - **Contrast with the memory-conditioned probe.** It sees the memory through reads M_h(q) and the output norm: the model's own retrieval function, trained to make the cue retrievable, with the shared magnitude normalised away. That view amplifies the cue, hence 49–71% cue-dependent ĝ at the last cut.
 - **`full_v3_s1`'s `cue_frac_H` ≈ 1e-15** (positions 6 and 10, from batch 1500) is not typical. It follows an escalation burst at batch 1000 (`H_over_G` 48). Outputs identical to machine precision suggest the hidden layer went dead for those inputs in that run (unverified).
-- **Untested idea:** centre the full predictor's input per chunk position over the batch. On c50 the remainder is almost exactly the cue. But it is a batch statistic, and input normalisation was removed earlier for stability.
+- **Untested idea:** centre the full predictor's input per chunk position over the batch. On c50 the remainder is almost exactly the cue. But it is a batch statistic, and input normalisation was removed earlier for stability. *Tested in the next entry.*
+
+### 2026-12-10 — Centring the full predictor's input: cue fit 0.14 → 0.58; with balanced injection 7/10 held on c50
+
+**Change.** New option `full_centre_input` (full predictor only). The predictor reads h minus the mean of h over batch rows at the same chunk position (`centre_per_position`), both when it injects and when it trains. Shared targets can then only come from the output bias. A test checks that a per-position offset added to every row leaves the injected ĝ unchanged. Arms (c50, `detach_every=2`, 10 seeds, 5000 batches):
+- `full_cin_v4`: full + `inject_orthogonal` + centred input;
+- `full_cin_bal_v4`: the same + `train_rows="cuts"` + `inject_balanced`.
+
+**Results.** cos_centred is the cosine of ĝ against the per-position-centred target (the cue fit), averaged over batches 0–500, 500–1500 and 1500–5000. "Held" means the final 100-batch mean is under 0.006. There were no crashes or non-finite losses.
+
+| Arm | Held | Reached the cutoff (incl. lost) | Median batch reached | cos_centred early / mid / late |
+|---|---|---|---|---|
+| full_orth_v4 | 0/10* | 2 | — | 0.14 / 0.27 / 0.34 |
+| **full_cin_v4** | 2/10 | 7 | 1740 | 0.51 / 0.60 / 0.61 |
+| **full_cin_bal_v4** | **7/10** | 9 | 1330 | 0.58 / 0.58 / 0.70 |
+| probe_memcond_balanced_v4 | 9/10 | 9 | 2210 | 0.70 / 0.71 / 0.78 |
+| no_sg | 4/9 | 5 | 3230 | — |
+
+\*The earlier entry's count of 1 (s3) used a looser end criterion; by this script's final-100-batch mean, s3 ends at 0.008.
+
+- **Centring fixes the cue fit.** The early cue fit is four times higher (0.14 → 0.51–0.58), and it is close to the probe predictor's. This confirms the previous entry's diagnosis: the cue was visible but drowned out by the shared, per-position variation in h. Once that variation is subtracted, the cue is the whole input.
+- **Cue fit alone is not enough.** `full_cin_v4` reaches the cutoff on 7/10 seeds but keeps it on only 2: five seeds solve and then lose it. That fits the shrinkage problem the balanced-injection entry found. The centred predictor still has an uncentred output bias that carries the shared part at full weight, while MSE shrinks the cue part.
+- **Balanced injection completes it.** With balanced injection, 7/10 held and 9/10 reached the cutoff. It reaches the cutoff the fastest of all arms (median 1330, against 2210 for the probe). It holds slightly less often than the probe (7 against 9) and beats `no_sg` (4/9).
+- **Caveats:**
+  - The batch-mean subtraction is a batch statistic. On c50 there are two episodes in equal shares, so the remainder is exactly the cue. With many different episodes per batch, or batch size 1, it would remove less (or everything).
+  - The full predictor still has about 1.07M parameters for an 8.4k-parameter memory. Centring makes it a working small-memory baseline, not a scalable one.
+
+### 2026-12-11 — Does the forget gate erase the cue? Only for the first ~50 batches; after that, decay raises the cue's share
+
+**Question.** The retention gate m = sigmoid(Linear(x)) decays the whole memory every chunk, whether or not anything new is being written. In a corridor of repeated observations, does that lower the cue's SNR before the junction?
+
+**Method.** `experiments/retention_trace.py` replays a c50 run deterministically (any arm, `no_sg` included). At each training write, it records the gates m, s and lr (per token and per cue in snapshots), and two quantities about the memory weights:
+- `sep`: ‖M_A − M_B‖ / RMS(M) after the write, where A and B are the two cues' memories. This is the cue's share of the memory. Uniform decay leaves it unchanged, because the read is RMS-normalised; content shared by both cues and written on top lowers it.
+- `new`: ‖M_after − m·M_before‖ / ‖M_after‖, the size of the write relative to the memory.
+
+Runs: one held and one failed seed each of `no_sg` (s0, s1), `probe_memcond_balanced_v4` (s0, s3) and `full_cin_bal_v4` (s0, s2). Write index w0 is the cue chunk and w9 the last written chunk. *(Correction, 2026-12-12: this said w9 was the junction. An episode is 51 steps, so the junction is step 50, alone in chunk 10. Chunk 10 is read, using the state after w9, but never written. "Junction" in the gate tables below means w9, the state the junction reads.)*
+
+**Gates.**
+
+| Run | Held | Corridor m | ∏ m over w1–w9 | s (corridor) | lr |
+|---|---|---|---|---|---|
+| no_sg s0 | yes | 0.84–0.88 | 0.23 | 0.3 | 0.20 |
+| no_sg s1 | no | 0.82–0.86 | 0.24 | 0.1 | 0.16 → 0.044 |
+| probe s0 | yes | 0.92–0.95 | 0.52 | 0.4–0.5 | 0.22 |
+| probe s3 | no | 0.67–0.80 | 0.05–0.10 | 0.2–0.4 | 0.25 → 0.8 |
+| full_cin_bal s0 | yes | 0.72–0.83 | 0.12 | 0.92–0.96 | 0.75 |
+| full_cin_bal s2 | no (solved 1500–2400, then lost) | 0.25–0.6, then 0.02–0.2 | 10⁻³ → 10⁻⁸ | 0.6 → 0.1 | 0.8–0.96 |
+
+- m starts at about 0.3 per chunk and rises to 0.8–0.9 within about 100 batches in every run, with or without SG. It never gets close to 1.
+- The gate does depend on content: it repeats with the 3-token pattern within a step, the cue token gets its own value, and it dips at the junction chunk. But it cannot depend on novelty, because it sees only x and not the memory or the inner error.
+
+**The cue's share of the memory.**
+
+| Run | sep at w0 → w9 (after batch 1000) | new per corridor write (after batch 1000) |
+|---|---|---|
+| no_sg s0 (held) | 0.015–0.019 → 0.05–0.08 | 0.03–0.09 |
+| probe s0 (held) | 0.017–0.020 → 0.14–0.34 | 0.03–0.05 |
+| full_cin_bal s0 (held) | 0.15–0.29 → 0.25–0.60 | 0.15–0.30 |
+| no_sg s1 (failed) | 0.004–0.010, flat | about 0.01 |
+| probe s3 (failed) | 0.02–0.03 → peak about 0.065 at w6 → 0.03–0.06 | rising to 0.20–0.31 at w7–w9 |
+| full_cin_bal s2 (failed, batch 4750) | 0.77 → 0.09 | 0.6–1.0 |
+
+- **Phase 1 (batches 0 to about 50) matches the hypothesis.** With m ≈ 0.3, each corridor write is 60–77% of the memory, and sep falls about 14× from the cue chunk to the junction (0.064 → 0.0046). The decay erases the corridor mapping and the next write restores it.
+- **After about 100 batches it reverses.** In every held run, sep *rises* along the corridor: 4× (no_sg), 8–17× (probe), 1.5–2× (full_cin_bal). The corridor writes are small (3–5% of the memory for no_sg and probe), so the corridor is learnt and the error-driven writes have shrunk.
+- **Likely mechanism (inferred, not measured):** the decay acts on the shared bulk of the memory: the learnt initial state W_0 and earlier shared writes. The cue difference is topped up each chunk by the momentum (s) and by writes that depend on the memory. The shared part shrinks faster than the cue difference, so the decay works like the per-position centring of the full predictor's input: it removes the shared baseline.
+- **The failed runs fail through the write, not through m:**
+  - no_sg s1 has normal m, but its lr and s collapse, so the cue barely enters (sep 0.004 at the cue chunk, against 0.015 in s0).
+  - In probe s3, late corridor writes grow (20–31% of the memory) and overwrite the cue, so sep peaks mid-corridor.
+  - In full_cin_bal s2, m collapses and every write replaces most of the memory. That run did solve between batches 1500 and 2400 with ∏m ≈ 10⁻³: the cue was carried by the memory-dependent writes, not retained, and that regime did not last.
+- full_cin_bal s0 uses a different route from probe s0: s ≈ 0.95 makes the momentum an integrator that re-adds the cue chunk's write, together with lower m and larger writes.
+
+**Per-token heatmap at batch 4750** (`results/retention_trace/gates_b4750.png`, made with `--heatmap`). The clearest content response is in the write lr, not the retention: the cue's observation token gets a spike in the write lr.
+
+| Run | lr at the cue token (A / B) | Mean corridor lr |
+|---|---|---|
+| no_sg s0 (held) | 0.89 / 0.63 | 0.20 |
+| probe s0 (held) | 0.77 / 0.94 | 0.24 |
+| full_cin_bal s0 (held) | 0.96 / 0.99 | 0.74 |
+| no_sg s1 (failed) | 0.04 / 0.08 | 0.04 |
+| probe s3 (failed) | 0.84 / 0.90 | 0.83 |
+| full_cin_bal s2 (failed) | 0.73 / 0.88 | 0.74 |
+
+- In the two cleanest held runs, the cue is written 3–4× harder than the corridor.
+- In the failed runs, either nothing is written (no_sg s1), or the corridor is written as hard as the cue.
+- full_cin_bal s0 is the exception: it has only a 1.3× contrast, and keeps the cue through s ≈ 0.95 instead.
+- **Correction: the cue-token spike is not learnt.** It is present at batch 0: seed 0 initialises with lr 0.88 / 1.0 at the cue token, against 0.34 in the corridor. What training did in no_sg s0 was halve the corridor lr (0.34 → 0.18).
+  - The initial cue-token lr does not predict `no_sg` success over seeds 0–9. The held seeds 0, 2, 4 and 7 start at (0.88, 1.0), (0.2, 0.22), (0.1, 0.79) and (0.42, 0.69). Three of the five failures start high: s3 (0.95, 0.93), s5 (0.9, 0.96) and s8 (0.92, 0.89).
+  - **How the gates train at all under truncation** (`detach_every=2`, windows of chunks (0,1), (2,3), …, (10)): they are shared Linear maps applied at every token. Their only task gradient comes from writes read inside the same window, i.e. a chunk-j write read at chunk j+1. That is one chunk of credit, and only for the first chunk of each window. The junction loss never reaches the cue's write. The cue gets into memory through the inner write rule, which needs no outer gradient; the outer loss only has to learn to read it.
+
+**Full BPTT reference** (`bptt` s0, s1; both held by about batch 1000):
+- **Full gradients don't drive m to 1.** Corridor m is 0.93–0.94 for s0 and 0.77–0.84 for s1 (∏m 0.42 and 0.10). s is 0.3–0.6.
+- **The cue's share still rises along the corridor:** 0.03 → 0.34 for s0 and 0.028 → 0.24 for s1. Corridor writes are 2–12% of the memory.
+- **The cue-token lr does not have to be high.** bptt s1 starts at (0.48, 0.34) and ends at (0.30, 0.19), below its corridor lr of 0.44, and still solves at full-BPTT speed. With full credit, a weak initial cue write and moderate forgetting are both fine. The same seed under `no_sg` fails, with all lr gates pushed to about 0.05.
+
+**Conclusions.**
+1. Uniform forgetting is not what limits the cue's SNR on c50 after the first ~100 batches. Higher retention would probably also keep more of the shared W_0, which could *lower* sep. Initialising m near 1 is therefore not obviously a fix, and it should be tested before assuming it helps.
+2. What differs between held and failed runs is how strongly the cue is written (sep at w0) and whether later writes stay small. The write lr and the write size matter more than m.
+3. The early phase does show the churn mechanism, and the SG's first credit arrives then. Whether a surprise-aware gate helps by shortening that phase is open.
+
+### 2026-12-11 — Initialising the retention gate at 0.95: `no_sg` 10/10 held on c50 (from 4/9); with SG, 10/10 at full-BPTT speed
+
+**Question.** Truncation gives the gates only one chunk of credit (previous entry), so they cannot learn the slow timescale the cue needs. Does setting that timescale in the initialisation instead help, and does it help the SG arms too?
+
+**Method.** `DTi_Config.gate_init` sets a gate's bias to logit(v), leaving its weights at their default init (`set_gate_init`, `tests/test_gate_init.py`). New c50 arms `<base>_<gate><value>`, 10 seeds × 5000 batches each:
+- `no_sg` with m = 0.95, m = 0.99, s = 0.9, and lr = 0.1;
+- `probe_memcond_balanced_v4` and `full_cin_bal_v4` with m = 0.95.
+
+The default init has bias 0 and gives m ≈ 0.3 at the start. "Held" means the final 100-batch mean loss is < 0.006. Solve batch means the rolling-50 mean first falls below 0.006. All 60 runs completed, with no crashes or non-finite values.
+
+| Arm | Held | Median solve batch | Seeds that failed |
+|---|---|---|---|
+| `bptt` (reference, 8 seeds) | 8/8 | 971 | — |
+| `no_sg` (9 seeds) | 4/9 | 3232 | 1, 3, 5, 6, 8 |
+| `no_sg_m95` | **10/10** | 1820 | — |
+| `no_sg_m99` | **10/10** | 1950 | — |
+| `no_sg_s90` | **10/10** | 2590 | — |
+| `no_sg_lr10` | 8/10 | 3900 | 1, 5 |
+| `probe_memcond_balanced_v4` | 9/10 | 2206 | 3 |
+| `probe_memcond_balanced_v4_m95` | **10/10** | **997** | — |
+| `full_cin_bal_v4` | 7/10 | 1330 | 2, 5, 8 |
+| `full_cin_bal_v4_m95` | **10/10** | **972** | — |
+
+- Biasing retention up fixes truncation on its own. m = 0.95 or 0.99 on the memory, or s = 0.9 on the momentum, rescues every `no_sg` seed that failed by default. Lowering the initial write lr helps less and is slower.
+- With m = 0.95, both SG arms are 10/10 and match full BPTT's median solve batch (997 and 972 against 971). They are about 1.9× faster than `no_sg_m95`. So the SG still supplies credit that truncation lacks, but on c50 that now shows as speed, not as solving at all.
+- The full predictor, centred and balanced, is no longer worse than the probe predictor here.
+
+**Traces** (`retention_trace` on `no_sg_m95` s1 and s3, and `probe_memcond_balanced_v4_m95` s3: all three are seeds that fail with the default init):
+- **m stays high throughout.** Corridor m is 0.95–0.98 from batch 0 to 5000, drifting slightly *up*. It never falls to the 0.8–0.9 that the default-init runs settle at. ∏m over the corridor is 0.66–0.84, against 0.05–0.52 for default init.
+  - The truncated gradient on m is weak, so the initialisation decides where m ends up.
+  - 0.95 is inside the range full BPTT chooses (0.77–0.94), so the bias works as a prior and does not override anything the task needs.
+- **The early churn phase disappears.** Corridor writes are 2–5% of the memory from batch 0. With the default init they are 60–77% for the first ~50 batches.
+- **The write lr no longer collapses.** In `no_sg_m95` s1, the corridor lr stays at 0.21–0.26. The same seed with the default init falls to 0.04 and fails.
+- **The hypothesis that high m lowers sep holds for `no_sg`, but it does not matter.**
+  - In `no_sg_m95` s1, sep is 0.004–0.009. That is as low as the failed default-init run (0.004–0.010), because the retained W_0 dominates RMS(M). Yet it solves.
+  - The cue's share does not need to be large. It needs to be stable over training, so that the readout can learn to decode it.
+  - With only 2 distinct episodes per batch, any consistent difference can be decoded.
+- **With SG, the cue's share grows.** In `probe_m95` s3, sep at the cue chunk rises from 0.016 to 0.06 by batch 500, and peaks at 0.20 at the junction. So the SG still turns up the cue write.
+  - Late corridor writes stay at 3–5%. In the failed default-init s3 they were 20–31% and overwrote the cue.
+
+**Conclusions.**
+1. On c50, most of the failure of truncated training was the default gate initialisation. The default retention churns the memory before the gates have learnt anything, and truncation can't then teach the gates the slow timescale. This is the known forget-gate bias / chrono-initialisation result for LSTMs (Gers et al. 2000; Jozefowicz et al. 2015; Tallec & Ollivier 2018), applied here to Titans' retention gates.
+2. I refuted my own prediction in the previous entry ("initialising m near 1 is not obviously a fix"). sep was the wrong thing to watch: stability of the memory early in training matters more than the cue's share.
+3. **c50 with m = 0.95 no longer separates SG from no SG by solve rate.** For SG to be *necessary* under a good init, the testbed needs to be harder: a longer corridor, `detach_every=1`, or distractors. All the earlier c50 comparisons in this log were made with the default init.
+
+### 2026-12-12 — Cue recall: storage and retrieval in read space. The cue's size in the junction's read separates held from failed runs; its direction doesn't
+
+**Question.** `sep` is a weight-space ratio whose denominator includes the retained W_0, so it can't compare runs with different retention. Measure the cue in the memory's own terms. Is the cue *stored*: does the memory still map the cue's key to the cue's value? Is it *retrieved*: does what the model reads carry it?
+
+**Method.** `retention_trace` now records, per chunk, for the memory state that chunk's reads see (chunk 0 sees W_0, chunk j the state after write j−1):
+- **The cue pair.** k_c and v_c are the cue token's key and `v_norm` value at write 0, for cue c. The cue token is the token whose write input differs most between the cues: the cue observation's state token. It differs by 29, against at most 1.4 for any other token. M_c(·) is the raw memory output, averaged over cue c's rows.
+- **`store_diff`** = cos(M_A(k) − M_B(k), v_A − v_B), averaged over k ∈ {k_A, k_B}. Both memories are read at the same key, so the measure is 0 for identical memories.
+  - Also recorded: `store_own` (own-cue memory against the other cue's) and `store_err` (the inner loss on the cue pair).
+- **`read_diff`** = cos(M_A(q_A) − M_B(q_B), v_A − v_B) at the model's own queries, per token.
+- **`read_sep`** = RMS(r_A − r_B) / RMS(r) of the `out_norm`-ed reads: the size of the cue difference in what is read, in any direction.
+- **Runs.** The 11 runs from the previous two entries were replayed with the new measures. The replay is deterministic, so gates, loss and solve batches match the earlier traces.
+- **Heatmap.** `--heatmap … --kind recall` → `results/retention_trace/recall_b4750.png`. The cosines run from green (−1) through white (0) to blue (+1). A third row shows `read_sep` per token on a violet log scale (0.01–2). Chunk 0's `read_sep` is not memory: those reads all see W_0, so they differ only because the cue chunk's queries differ.
+- **Checks.**
+  - Returns-to-go are 0 in every c50 episode, so they can't leak the cue around the memory.
+  - An episode is 51 steps. The junction (step 50) is alone in chunk 10, which is read but never written. See the correction in the 2026-12-11 entry.
+  - At the junction, only the return and state tokens are clean, because the junction action token's input is the action and so differs by cue. The decision token is the junction's **state token**.
+
+**The cue's size in the decision token's read** (`read_sep`, by training batch):
+
+| Run | Held | Solve batch | b0 | b250 | b500 | b1000 | b2000 | b4750 |
+|---|---|---|---|---|---|---|---|---|
+| bptt s0 | yes | 1067 | 0.00 | 0.05 | **1.06** | 0.51 | 0.29 | 0.49 |
+| bptt s1 | yes | 1055 | 0.03 | 0.02 | 0.14 | **1.19** | 1.42 | 1.13 |
+| probe s0 | yes | 1096 | 0.00 | 0.07 | 0.23 | **0.98** | 0.55 | 0.39 |
+| probe m95 s3 | yes | 773 | 0.10 | 0.08 | **1.37** | 0.96 | 0.72 | 0.58 |
+| full_cin_bal s0 | yes | 1054 | 0.00 | 0.14 | **1.25** | 0.41 | 0.13 | 0.10 |
+| no_sg s0 | yes | 1965 | 0.00 | 0.05 | 0.05 | 0.05 | **0.28** | 0.29 |
+| no_sg m95 s3 | yes | 1591 | 0.10 | 0.04 | 0.04 | 0.04 | **0.18** | 0.18 |
+| no_sg m95 s1 | yes | 3971 | 0.04 | 0.01 | 0.01 | 0.01 | 0.01 | **0.10** |
+| no_sg s1 | no | — | 0.03 | 0.01 | 0.01 | 0.01 | 0.01 | 0.02 |
+| probe s3 | no | — | 0.08 | 0.03 | 0.02 | 0.02 | 0.02 | 0.00 |
+| full_cin_bal s2 | no (solved, then lost) | 1052 | 0.02 | 0.10 | 1.10 | 1.31 | 0.28 | 0.00 |
+
+- **Every run solves when the cue difference in the decision token's read jumps, and loses it when that difference goes.** full_cin_bal s2 rises to 1.31, then decays to 0 as it unlearns.
+- **Runs with long-range credit reach about 1.** That is bptt, probe and full: the cue difference is as large as the read itself.
+- **`no_sg` runs solve with 0.10–0.29.** With no gradient to the cue's write, the junction loss can still train the junction's query (q_proj, in the junction's own window) to find a small stored difference. So `no_sg` solves by learning to *retrieve*, and the credit-carrying runs also amplify what is *stored*.
+- The failed runs stay at 0.00–0.02 throughout.
+
+**Direction against the cue's value doesn't separate the runs.**
+- **Storage.** `store_diff` at the junction state is −0.03 for bptt s0 (held) but 0.47 for no_sg s1 (failed). Every run stores *some* cue-aligned difference at the cue key.
+  - `store_err` is 0.5–1.05 throughout. With unit-RMS targets, 1 is the error of predicting zero. So the memory never reconstructs v_cue at k_cue: the writes nudge the memory towards the cue's value without fitting it.
+- **Retrieval.** At the decision token, `read_diff` is about 0 in bptt s0, +0.09 in bptt s1, −0.21 in full_cin_bal s0 (all held) and +0.40 in no_sg s1 (failed).
+- So what the junction reads differs by cue, but not in the direction of the cue's stored value. The memory is used as a cue-dependent state that the readout decodes in whatever direction the difference lies, not as a key → value lookup of the cue.
+
+**Conclusions.**
+1. **What matters is the size of the cue difference in the decision token's read (`read_sep` at chunk 10, state token).** It is the cleanest predictor of held vs failed seen so far, and it rises at the solve batch. Watch it, rather than `sep` or the cosines.
+   - Caveat: it is partly a consequence of solving, since the training signal amplifies the read once the cue is used. It is a diagnostic, not yet a cause.
+2. **no_sg s1 fails on size, not storage.** It stores the cue in the right direction (cos about 0.5 all the way along the corridor), but the difference is tiny: `read_sep` is 0.01 in every chunk, after the lr collapse. With m = 0.95 the same seed keeps the same tiny size until batch 4000. It solves only when retrieval finds it (0.10).
+3. **The key → value cosine measures are not useful diagnostics on this task.** They stay in `retention_trace` for completeness.
 
 ---
 
@@ -1087,6 +1279,8 @@ Per-phase means over seeds. "Cut-target episode-specific share" is `sg/target_ce
 15. **Inject the parts of ĝ in the proportions the targets have.** An MSE predictor keeps the easy, shared part of its target and shrinks the uncertain, episode-specific part. Injected as is, that over-weights the shared push compared with the true gradient. Scaling the shared part by the fraction of the specific part captured (ρ) restored the balance and took c50 from 4/10 to 9/10, with no assumption that the true mean is 0 (2026-12-10).
 16. **Delaying injection is not neutral.** Warm-ups with injection off cost 1000 batches of `no_sg`-like training, and they hurt on c50 both times (1/10, 4/10) even when the predictor was already good.
 17. **Check the SG's direction against the state it is injected at.** A ĝ with a component along −h makes the linear surrogate reward growing the state. Through gates near 1 that becomes an undamped integrator, and the bootstrapped targets then escalate without bound. Monitor cos(ĝ, h) (`sg/cos_state`). Removing that component at injection (`inject_orthogonal`) took the full predictor from 9/10 to 0/10 diverged (2026-12-10). Normalising the targets treats only the symptom.
+18. **Show the predictor what differs, not what is shared.** A cue that is a tiny fraction of the input energy is fitted badly however much capacity there is. Removing the shared per-position part of the full predictor's input raised its cue fit from 0.14 to 0.58, and with balanced injection took c50 from 0/10 to 7/10 held (2026-12-10). The probe predictor gets the same effect by reading the memory through the model's own normalised retrieval.
+19. **Initialise slow gates slow, especially under truncation.** Truncated credit can't teach a gate a timescale longer than the window, so the init has to supply it. Biasing the Titans retention gate to 0.95 took truncated `no_sg` on c50 from 4/9 to 10/10, and both SG arms to 10/10 at full-BPTT speed (2026-12-11). A diagnostic that looks right (the cue's share of the memory) can still miss the effect: what matters is that the memory is stable early in training.
 
 ---
 
@@ -1119,7 +1313,7 @@ Per-phase means over seeds. "Cut-target episode-specific share" is `sg/target_ce
   - keep global parameters on task gradients only.
 - [ ] **A setting where the SG must teach the write:** c50 with `detach_every=1` or 2, comparing `no_sg`, `bptt` and `probe_centred_v4`. Does centred SG beat a frozen or truncation-trained write? Also the `no_sg` transition over `detach_every` 6, 4, 3 and 2.
 - [x] **A probe capacity arm** *(`probe_ctx_big_v3`: 64 probes, `probe_d_model=64`, `probe_layers=2`)*. Not the limit: it fails on the same seeds as the small one, with no better centred fit.
-- [x] **The full predictor still diverges** *Resolved 2026-12-10: `inject_orthogonal` (0/10 diverged on c50, from 9/10). The cause was ĝ anti-aligned with the state, not target scaling. It is stable but still harmful (1/10 solved against `no_sg` 4/9), because it carries no cue credit.* Original note: 3/5 on c50 v2, with `state_in` about 1e9, despite per-position, per-batch `g_scale`. Drop it as anything but a small-memory baseline, or give it the same structure (project ĝ onto the read Jacobian's range).
+- [x] **The full predictor still diverges** *Resolved 2026-12-10: `inject_orthogonal` (0/10 diverged on c50, from 9/10). The cause was ĝ anti-aligned with the state, not target scaling. It is stable but still harmful (1/10 solved against `no_sg` 4/9), because it carries no cue credit. With `full_centre_input` and balanced injection: 7/10 held (see the centred-input entry).* Original note: 3/5 on c50 v2, with `state_in` about 1e9, despite per-position, per-batch `g_scale`. Drop it as anything but a small-memory baseline, or give it the same structure (project ĝ onto the read Jacobian's range).
 - [ ] **Probe predictor fit is bimodal across seeds.** *(On c50 v1 this showed as s3/s4 fitting worse than zero; on v2, with the out-norm read, not yet seen.)* 3/10 seeds fit worse than zero, with near-orthogonal, unspread probes and the momentum ĝ worst. Try: a separate probe lr, more trunk layers, or own probes for momentum (plan §9 Q1–2).
 - [ ] **More than one cut.** Only two windows (one SG boundary) have been tested. Multiple cuts make targets bootstrap through several predictors, which is TD-like and has its own divergence risks.
 - [ ] **The probe predictor reads its probes twice (efficiency, for scale).**
@@ -1129,6 +1323,7 @@ Per-phase means over seeds. "Cut-target episode-specific share" is `sg/target_ce
     - use plain autograd: H = sg(H).requires_grad_(), r = read(H, p), features from r.detach(), then `autograd.grad(r, H, grad_outputs=u, create_graph=True)` once per cotangent. Wrap it in `grads_preserved`: `autograd.grad` fires `retain_grad` hooks (lesson 13).
     - or compute the trunk and heads inside the per-sample `vmap`, between `vjp` and the pullback.
   - Not worth it now (16 probes, small MLP memory; the saving is roughly 10–25% of the predictor's own time). With thousands of probes on a larger memory it could matter. Profile first, and keep `test_probe_gradients_match_autograd_for_mlp_memory` as the check.
+- [ ] **A harder testbed under the m = 0.95 init (next).** On c50, `no_sg_m95` solves 10/10, so SG now only adds speed (about 1.9×). Candidates: corridor 100, `detach_every=1`, or distractor observations. Also decide whether m = 0.95 becomes the default init for all arms, and rerun `bptt` with it.
 - [ ] **Per-token gates.** The retention gates are currently averaged over the chunk's tokens (`mean(dim=1)`); see the TODO in `TitansMemory.write`.
 - [ ] **Multiple inner steps per write**, or a smaller `mini_batch_len`, for a better-conditioned fit. This trades compute and graph depth.
 
@@ -1156,6 +1351,7 @@ Per-phase means over seeds. "Cut-target episode-specific share" is `sg/target_ce
 
 **Committed diagnostic tools.**
 - `experiments/sg_ground_truth.py`: the oracle. True, local and SG gradients at each cut, per position and per cue.
+- `experiments/retention_trace.py`: per-write gates (m, s, lr) by chunk, per-token and per-cue snapshots, the cue's share of the memory (`sep`) and the write size (`new`). Per chunk, it also records cue storage at the cue key (`store_diff`, `store_own`, `store_err`) and retrieval at the model's queries (`read_diff`, and `read_sep`, the most useful one: its value at the junction state token). Works for any c50 arm including `no_sg`. `--heatmap --kind gates|recall` plots per-token gates or the cue recall measures.
 - `experiments/sg_write_trace.py`: a per-batch trace of write gates, inner ratio, state norms, injected vs task gradient per parameter group, and cos(ĝ, h). It replays a run deterministically. `--show` prints a saved trace.
 
 **Diagnostic techniques used.** Apart from the tools above, the harnesses were temporary scratch scripts; recreate them from these descriptions.

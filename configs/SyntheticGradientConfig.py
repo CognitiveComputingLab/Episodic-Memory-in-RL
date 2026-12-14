@@ -39,6 +39,10 @@ class SyntheticGradientConfig:
     # rotate the state but not grow or shrink it. Without it the full predictor learns ghat anti-aligned with the state:
     # the surrogate then rewards growing the memory, drives the retention gates to 1 and the run diverges (log, 2026-12-10).
     inject_orthogonal: bool = False
+    # Full predictor only: feed it the state minus its mean over the batch's rows at the same chunk position, i.e. only
+    # what differs between episodes. In the raw state the cue is a tiny direction (<1% of the energy) that the MLP never
+    # learns to amplify, while it is most of the target (log, 2026-12-10). Shared targets then come from the bias alone.
+    full_centre_input: bool = False
     # The write gates (retention, write step size) scale every write alike, so the surrogate's gradient on them only
     # sees ghat's batch mean. "log": also log sg/gate_grad_injected vs sg/gate_grad_task. "block": log, and remove the
     # surrogate's gradient from the gates (they then learn from the task loss only). Costs one extra backward per window.
@@ -62,5 +66,7 @@ class SyntheticGradientConfig:
             raise ValueError("bootstrap_discount must be non-negative")
         if self.inject_centred and self.inject_balanced:
             raise ValueError("inject_centred and inject_balanced are alternatives")
+        if self.full_centre_input and self.predictor != "full":
+            raise ValueError("full_centre_input applies to the full predictor only (the probe predictor reads the state)")
         if self.train_rows not in ("all", "cuts"):
             raise ValueError(f"Unknown train_rows {self.train_rows!r}")
