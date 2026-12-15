@@ -1250,6 +1250,288 @@ The default init has bias 0 and gives m ≈ 0.3 at the start. "Held" means the f
 2. **no_sg s1 fails on size, not storage.** It stores the cue in the right direction (cos about 0.5 all the way along the corridor), but the difference is tiny: `read_sep` is 0.01 in every chunk, after the lr collapse. With m = 0.95 the same seed keeps the same tiny size until batch 4000. It solves only when retrieval finds it (0.10).
 3. **The key → value cosine measures are not useful diagnostics on this task.** They stay in `retention_trace` for completeness.
 
+### 2026-12-14 — Analysis (no new runs): what balanced injection corrects, and where it stops being valid
+
+**Question.** What exactly does balanced injection correct? Would it still work with many distinct episodes per batch, or with episodes not aligned in time? This entry has derivations only, checked against the code and against the oracle file `results/sg_ground_truth/probe_memcond_cuts_v4_s2.json`.
+
+**Checked: the predictor loss is per sample.**
+- `predictor_loss` takes `(pred − target)²` per row and element, before any averaging.
+- Both predictors output one ĝ per row. `ProbePredictor` shares its probe tokens across the batch, but the reads, cotangents and Jacobians are per sample.
+- Per-sample MSE splits exactly as mean_b ‖ĝ_b − T_b‖² = ‖ḡ − T̄‖² + mean_b ‖ĝ_c,b − T_c,b‖².
+- So the shrinkage is not a bug in the loss. The mean term is easy to drive to 0. The centred term needs a cue that is about 1% of the predictor's input.
+
+**Where the push on the gates comes from, in parameter space.**
+- Take a parameter θ shared by every episode, with J_b = ∂h_b/∂θ = J̄ + ΔJ_b. At one cut, the surrogate's gradient on θ is exactly
+
+      Σ_b J_bᵀ ĝ_b = B·J̄ᵀḡ  (mean push)  +  Σ_b ΔJ_bᵀ ĝ_c,b  (covariance term)
+
+  The cross terms vanish, because ΔJ_b and ĝ_c,b each sum to 0 over the batch.
+- "Write the cue harder" lives in the covariance term. The write lr moves the two cues' memories apart (that is ΔJ), and the true gradient wants them apart.
+- With ḡ ≈ T̄, the mean push is about right. What is wrong is the covariance term, shrunk by about ρ. The sign of the total flips when ρ·|covariance| < |mean push| < |covariance|.
+- The covariance term scales with ΔJ (the cue separation in the state) *and* with ρ (which falls as the cue gets harder to see). It is roughly quadratic in cue strength, while the mean push doesn't depend on it. That is the self-reinforcing collapse the oracles showed.
+- **Balanced injection does not remove the bias.** It scales the *correct* term (the mean) down by the same ρ, so the total is about ρ × the truth, with the right sign. The split that matters is "what the predictor can see" against "what it can't". The batch mean stands in for the first.
+
+**What ρ is.**
+- ρ = ⟨ĝ_c, T_c⟩ / ‖T_c‖², per position, on cut rows. It is a regression coefficient (error in ĝ_c orthogonal to T_c doesn't count), not a ratio of the two components' sizes.
+- The method never measures the mean part. It assumes ḡ ≈ T̄ *in direction*. The oracle's amplitudes (below) compare sizes only, so that assumption is untested.
+
+**Why scale the mean down, rather than the episode-specific part up (÷ρ).**
+- ĝ_c = ρT_c + ε, so ĝ_c/ρ = T_c + ε/ρ. That amplifies the error along with the signal, worst when ρ is small and noisy: early in training, and on failing seeds.
+- It would also raise the gain of every bootstrap link (lesson 17).
+- Scaling down is bounded: the worst case, ρ = 0, is plain centring.
+- It costs little. AdamW normalises the update size of parameters trained mostly by the injection (the write path).
+- Untested middle ground: a capped ĝ_c / max(ρ, 0.5).
+
+**Correction to the 2026-12-10 memory-conditioned probes entry.**
+- An amplitude in units of |G| is √(energy fraction) × √(E_X / E_G). Square roots, because energies add (the shared and cue parts are orthogonal) but the push on parameters is linear in length.
+- Recomputed from the file, at position 10, batch 250 (`cue_frac_T` = `cue_frac_G` = 0.936, `cue_frac_H` = 0.488, `H_over_G` = 0.386):
+  - target: shared √0.064 = **0.25** (the entry said 0.24, from the rounded 0.94), cue 0.97;
+  - ĝ: shared 0.386·√0.512 = 0.28, cue 0.386·√0.488 = 0.27.
+- The conclusion stands. The cue-to-shared length ratio is 3.9 for the target and 1.0 for ĝ.
+
+**Balanced injection relies on c50 having 2 aligned episodes.** The decomposition above holds for any batch; the remedy's proxies don't.
+- **Many distinct episodes.**
+  - Variation the predictor sees easily (observations, context) counts as episode-specific and is fitted well. It pushes ρ towards 1, even if the memory-carried credit is captured at, say, 0.2. The mean and the easy variation then outweigh that credit again.
+  - One scalar ρ can't describe shrinkage that differs by source.
+  - Batch statistics couple episodes. At batch size 1 the method breaks: T_c = 0, ρ never moves off 0, and nothing is injected.
+- **Misaligned episodes** (cue or decision at different times; variable lengths).
+  - ḡ, ρ and `g_scale` are grouped by chunk index, which is then no longer task phase.
+  - Per-position `g_scale` mixes very different gradient sizes again: the 2026-12-08 problem.
+  - The mean push probably weakens, because J_b is less shared across episodes. The shrinkage of the covariance term remains.
+- **Implementation gap.** The SG path uses no padding mask (`EpisodeTrainer.iter` runs every window over the whole batch). With variable lengths, rows whose episode has ended would get ĝ injected, enter ḡ, and train the predictor on zero targets. It doesn't arise on c50, where every episode is 51 steps.
+
+**Proposed general version (untested): a memory-blind baseline.**
+- ĝ = b(x) + m(h, x).
+  - b sees only what is visible regardless of the memory's contents: time-to-go (known in offline training on whole episodes) and the context tokens.
+  - m reads the memory.
+- ρ = EMA of ⟨m, T − b⟩ / ‖T − b‖², keyed by time-to-go rather than chunk index. Inject m + ρ·b.
+- It uses no batch statistics, so it works at batch size 1 and with misaligned episodes. On c50, where b learns the per-position mean, it reduces to the current method.
+- Caveats:
+  - it still assumes the memory part is shrunk evenly;
+  - b must really have no memory access, or it will absorb the credit it is meant to protect.
+
+**Does ρ approach 1 with training? No: it plateaus at about 0.55–0.75.**
+- Source: `sg/balance_rho` and `sg/cos_centred` pulled from wandb (`xmaze_c50_sg`), 10 seeds per group. Each cell is the median over seeds of the mean within the batch range.
+
+| Group | 0–250 | 250–500 | 500–1k | 1k–2k | 2k–3.5k | 3.5k–5k |
+|---|---|---|---|---|---|---|
+| `probe_memcond_balanced_v4` | 0.38 | 0.58 | 0.51 | 0.48 | 0.62 | 0.69 |
+| `probe_memcond_balanced_v4_m95` | 0.56 | 0.79 | 0.64 | 0.69 | 0.76 | 0.74 |
+| `full_cin_bal_v4` | 0.49 | 0.62 | 0.42 | 0.49 | 0.49 | 0.56 |
+| `full_cin_bal_v4_m95` | 0.60 | 0.65 | 0.55 | 0.58 | 0.60 | 0.58 |
+
+- **It does rise with the positive feedback.** Examples: probe s2 0.18 → 0.77, probe s1 0.55 → 0.89. It falls only in the seeds that struggle (probe s3, the one failure: 0.57 → 0.26).
+- **No run reaches 1.** The best late value is 0.89. The stronger cue under m = 0.95 lifts ρ by about 0.05–0.15, but not to 1.
+- **It dips in the 500–1000 range**, around the breakthrough, when the targets change fastest. That points to the predictor lagging moving targets.
+- **Both direction and length fall short.** ρ = cos(ĝ_c, T_c) × ‖ĝ_c‖/‖T_c‖. Late on, `cos_centred` is about 0.73–0.85 and ρ/`cos_centred` (≈ the length ratio) is about 0.80–0.87.
+- **So the mean is still scaled by about 0.6–0.75 at the end of training.**
+- **Whether that late scaling is still *needed* is untested.** With ρ ≈ 0.7, plain injection flips the sign only when |M| is between 0.7|C| and |C|, a narrow window. The closest evidence is `full_cin_v4` (plain injection, late cue fit 0.6), which reached the cutoff on 7/10 seeds but held only 2. Balancing is adaptive (ρ → 1 would give plain injection), so leaving it on costs nothing.
+- **Caveat:** ρ is measured against the bootstrapped targets, not the truth.
+- **ρ behaves like the R² of a least-squares fit.** The predictor's last layer is linear, so at a least-squares optimum its residual is orthogonal to its output. Then ρ ≈ ‖ĝ_c‖²/‖T_c‖² = R² of the episode-specific part, and cos(ĝ_c, T_c) ≈ ‖ĝ_c‖/‖T_c‖ ≈ √ρ.
+  - The late medians match: √ρ = 0.83 / 0.86 / 0.75 / 0.76, against `cos_centred` 0.82 / 0.85 / 0.73 / 0.73 and length ratio 0.84 / 0.87 / 0.80 / 0.80, for the four groups in the order of the table.
+  - So the predictor is calibrated, not under-confident. The short length is the MSE-optimal response to the part of the direction it misses; scaling ĝ_c up would raise its loss.
+  - The open question is why R² stays at 0.6–0.75 when the 2-episode target is deterministic given the cue. Hypotheses, most likely first:
+    1. the bootstrapped targets drift, and include the predictor's own downstream errors (consistent with the dip at the breakthrough);
+    2. aliasing across the 5 cut positions. There is no *explicit* position input, but the c50 config uses `time_embed='global_sinusoidal'`, added to every token. So the context (the stashed write input `x`) carries absolute time, and the context-conditioned probe arms (`probe_context=True`, including all balanced probe arms) can see the position. For them this is a capacity question at most. It applies fully to the full predictor, which ignores the context (lower ρ, 0.56–0.58, though its bottleneck could explain that too), and to probe arms without context;
+    3. the probe form uses the Jacobian at the current state, and the full predictor has a 32-unit bottleneck.
+
+**The shrinkage compounds along the bootstrap chain.**
+- Each cut's target contains the backprop of the next cut's injection, ≈ ρ × that target. So credit from n cuts away arrives scaled by roughly the product of the per-link capture fractions, as with a TD discount.
+- The cause is the predictor's MSE shrinkage of the episode-specific part (ρ ≈ R²), not balancing. Balancing only gives the mean the same discount.
+- Without balancing, the episode-specific credit is still discounted at every link while the mean is not, so the imbalance grows with distance from the decision. That fits the warmboot finding.
+- Measured against the truth (oracle `probe_memcond_balanced_v4_s2`), the credit ĝ delivers at each cut is cos(H, G)·‖H‖/‖G‖:
+
+| Batch | Cut 10 (exact) | Cut 8 | Cut 6 | Cut 4 | Cut 2 |
+|---|---|---|---|---|---|
+| 500 | 0.50 | 0.26 | 0.26 | 0.16 | 0.08 |
+| 1000 | 0.50 | 0.16 | 0.12 | 0.06 | 0.05 |
+| 1500 | 0.61 | 0.57 | 0.50 | 0.41 | 0.33 |
+
+- So the effective discount is about 0.6–0.9 per link, improving over training. By batch 1500 the first cut gets about half the last cut's share.
+- Adam normalises a uniform scale, but not this *relative* weighting. The shared write parameters sum credit over all chunks, so the far-from-decision chunks (the cue write) are under-weighted. On c50 (5 cuts) it is tolerable: the m = 0.95 runs match `bptt` speed. Over many more cuts it would compound, e.g. 0.86²⁰ ≈ 0.05.
+
+**Follow-ups.** Added to Section 5.
+
+### 2026-12-14 — Why ĝ misses target energy: the elementwise clamp and slow tracking, not capacity
+
+**Question.** ρ plateaus at 0.55–0.75 and credit shrinks along the chain. Is the predictor too small? What limits it?
+
+**Method.** Scratch scripts, not committed. Replays of `probe_memcond_balanced_v4` s2 and `probe_memcond_balanced_v4_m95` s0 and s3 (one seed per cell, so treat differences between arms as indicative).
+- Snapshots at batches 300–4000 of the state, context, target T, true gradient G and predictor, one row per cue per cut (10 distinct rows).
+- **Frozen fits:** keep training the predictor on a snapshot's fixed targets. Also free per-row probes, 64 probes, 3 layers and d = 128, each with and without the output clamp.
+- **End to end**, 2 × 2: elementwise clamp `5·tanh(ĝ/5)` or a *row-norm* clamp (bounds each row's RMS at 5, keeps its direction); K = 1 or K = 5 predictor steps per batch on that batch's cut rows, targets fixed.
+- Credit = ⟨ĝ_c, G_c⟩/‖G_c‖²: the share of the true episode-specific gradient delivered. 1 is perfect.
+
+**Result 1: capacity is not the limit.** On fixed targets the existing 16-probe, 1-layer predictor gets close to the clamp's ceiling after 1000–3000 steps: within about 0.06 at most cuts, 0.15 at worst (s2, batches 300 and 1000). On s2 at batch 500, cut 10, every clamped variant (64 probes × 3 layers × d = 128 and free probes included) stops at ρ ≈ 0.61, the ceiling. Without the clamp the existing predictor reaches 1.00.
+
+**Result 2: the elementwise clamp caps ρ at the last cut.** The target is concentrated in a few entries (up to 34× `g_scale`), so early in training 32–65% of its energy at cut 10 is in entries above 5. Ceiling on ρ at cut 10, batch 300: 0.51 / 0.93 / 0.78 (s2 / m95 s0 / m95 s3); live ρ 0.44 / 0.82 / 0.72. The Phase 0 oracle (2026-12-04) fitted without the clamp, so it missed this.
+
+**Result 3: the predictor also lags.** At cuts 2–8 on s2, batch 300, ρ is 0.02–0.11 live and 0.54–0.82 after 100 more steps on the same targets. Before the solve, G barely turns in 30 batches (cos ≥ 0.97 at batch 300) while the bootstrapped T does (cos 0.70–0.97 at cuts 2–8): the chain moves faster than the truth.
+
+**Result 4: end to end, fixing both works best.** Credit at batch 300, cut 2 / cut 10:
+
+| Run | Current | Norm clamp | K = 5 | Norm clamp + K = 5 |
+|---|---|---|---|---|
+| default s2 | 0.00 / 0.44 | 0.00 / 0.20 | 0.37 / 0.54 | **0.70 / 1.00** |
+| m95 s0 | 0.62 / 0.82 | 0.72 / 0.85 | 0.85 / 0.87 | **0.91 / 0.97** |
+| m95 s3 | 0.24 / 0.72 | 0.44 / 0.93 | 0.75 / 0.82 | **0.93 / 0.99** |
+
+- It is less clean at batch 500: with both, cut 10 stays at 0.85–0.96 but cut 2 falls to 0.13 / 0.30 / 0.43, below K = 5 alone (0.46 / 0.88 / 0.78).
+- **The norm clamp alone is not safe.** Default s2 (solved at 978 with the current clamp) never solved in 4200 batches. Default s3, which fails with the current clamp, solved at 999.
+- **Solve speed did not change** with both fixes: 883 / 1002 / 789. These runs already solve at about `bptt` speed, so c50 can't show a benefit.
+
+**Reading.**
+- Where credit was lost: mostly at the last cut or two, not evenly per link. On m95 s0 at batch 300 it is 0.82 at cut 10 and 0.58–0.64 at all earlier cuts.
+- Late ρ is not evidence of a defect. After the solve, G itself can reverse within 10 batches (cos −0.24 at cut 10, m95 s0, batch 2500), so nothing can track it.
+- Only 10 distinct inputs: capacity may still matter with many different episodes.
+
+**Cost.** K = 5 took about 20–25% longer per batch (3 runs in parallel).
+
+**Frozen fits with the norm clamp (added 2026-12-15).** Same snapshots and protocol as result 1 (s2 at batches 300 and 500; m95 s0 and s3 at batch 300), with the norm clamp in place of the elementwise one.
+- **Ceiling:** 0.98–1.00 at every cut, against 0.48–0.84 at cut 10 for the elementwise clamp. Target row RMS is at most 1.01 `g_scale`, far below the cap of 5, so the norm clamp barely acts on these rows; it only guards against blow-ups.
+- **Fits:** matched no clamp at every step count. After 3000 steps, ρ was 0.93–1.00 at all cuts for the live predictor, a fresh one and a fresh 64p × 3l × d128 one.
+- **No retraining needed at cut 10:** the live predictor, trained under the elementwise clamp, gave ρ 0.95–1.05 at cut 10 as soon as the clamp was swapped, against 0.44–0.82 with it. Its raw output already had the right size.
+- **The elementwise clamp also binds at cuts 2–8 later:** on s2 at batch 500 their ceiling is 0.82–0.88.
+
+**Follow-ups.** Norm clamp + K steps as config options, 10 seeds, on a harder testbed; ~~a slow-moving copy of the predictor for bootstrapping~~ (tried, see the next entry); then de-shrinking the bootstrap (Section 5).
+
+### 2026-12-15 — A slow copy of the predictor for the bootstrapped targets: steadier targets, slower credit, not a fix
+
+**Question.** Does bootstrapping from a slow-moving (Polyak) copy of the predictor stop credit at the early cuts collapsing as the targets drift (the batch-500 drop with norm clamp + K = 5)? Does it fix seed 2, which fails with the norm clamp alone?
+
+**Method.** Scratch replay (no repo change) on top of norm clamp + K = 5. The model still receives the live predictor's ĝ. Only the bootstrapped targets use the slow copy: a `target_correction` through `_reweight_bootstrap` replaces Jᵀĝ_live with Jᵀĝ_slow. The copy is updated θ_slow ← θ_slow + τ(θ − θ_slow) once per batch, after the K steps. τ = 0.1 and 0.02; s2 and m95 s0, s3; 1610 batches. Check: τ = 1 reproduces the K = 5 losses to within GPU noise (120 batches).
+
+**Results.** Credit vs G at cut 2, and solve batch:
+
+| Run | b300 | b500 | b1000 | b1500 | Solved |
+|---|---|---|---|---|---|
+| s2, no copy | 0.70 | 0.13 | 0.91 | 0.16 | 883 |
+| s2, τ = 0.1 | 0.01 | 0.13 | 0.91 | 0.87 | never |
+| s2, τ = 0.02 | 0.02 | 0.05 | 0.07 | 0.21 | never |
+| m95 s0, no copy | 0.91 | 0.30 | 0.80 | 0.10 | 1002 |
+| m95 s0, τ = 0.1 | 0.82 | 0.86 | 0.98 | 1.27 | 1035 |
+| m95 s0, τ = 0.02 | 0.19 | 0.17 | −0.97 | 0.01 | 1148 |
+| m95 s3, no copy | 0.93 | 0.43 | 1.18 | −0.05 | 789 |
+| m95 s3, τ = 0.1 | 0.76 | 0.70 | 1.04 | 0.20 | 1133 |
+| m95 s3, τ = 0.02 | 0.15 | 0.09 | 0.13 | 0.64 | never |
+
+- **τ = 0.1 removes the batch-500 drop on both m95 seeds** (0.30 → 0.86 and 0.43 → 0.70; cuts 2–8 hold at 0.70–1.00). Both still solved later (1035 vs 1002, 1133 vs 789).
+- **τ = 0.02 starves the early cuts.** The live predictor fits its targets (ρ vs T 0.95–1.00), but the targets are stale: cos(T, G) at cut 2 is 0.52–0.79 at batch 300. Credit takes about 1/τ batches to cross each link, so 5 links need hundreds of batches. 2 of 3 runs never solved.
+- **Seed 2 fails with both τ**, where K = 5 without the copy solved at 883. With τ = 0.1, credit at cuts 2–10 is 0.87–1.02 by batch 1500, yet the loss stays at 0.015. Something other than credit at the cuts blocks it; not identified.
+
+**Reading.** The slow copy does steady the bootstrapped targets, but it trades that for slower credit propagation along the chain. On c50 that tradeoff costs solve speed, and it does not fix seed 2. Three seeds and large run-to-run variance (cut-10 credit on s2 at batch 500: 0.96 without the copy, 0.13 with τ = 0.1, though the copy never touches cut 10's exact target) mean this is indicative only.
+
+**Follow-ups.** Not pursuing the slow copy for now. If target drift matters on a harder testbed, fewer links (n-step or λ targets) avoid the propagation delay. Why seed 2 fails at high credit with τ = 0.1 is open.
+
+### 2026-12-15 — A higher predictor learning rate does not substitute for extra predictor steps
+
+**Question.** Can one predictor step per batch at a higher learning rate replace K = 5 steps at 1e-3? Both move the predictor about as far per batch under Adam, and one step is cheaper.
+
+**Method.** Scratch replay, norm clamp, K = 1, `predictor_lr` 3e-3 and 5e-3; s2 and m95 s0, s3; 1610 batches. Compared with the norm clamp at 1e-3 (K = 1) and with K = 5 at 1e-3.
+
+**Results.** Credit vs G at cut 2 / cut 10 at batch 300, and solve batch:
+
+| Run | lr 1e-3, K = 1 | lr 3e-3, K = 1 | lr 5e-3, K = 1 | lr 1e-3, K = 5 |
+|---|---|---|---|---|
+| s2 | 0.00 / 0.20, never | 0.01 / 0.16, never | 0.00 / 0.91, never | 0.70 / 1.00, 883 |
+| m95 s0 | 0.72 / 0.85, 1005 | 0.27 / 0.76, 996 | 0.60 / 0.90, 998 | 0.91 / 0.97, 1002 |
+| m95 s3 | 0.44 / 0.93, 771 | 1.29 / 0.93, 858 | 0.21 / 0.34, 848 | 0.93 / 0.99, 789 |
+
+- **No consistent gain over 1e-3, and well below K = 5 on every seed.** Credit at the early cuts swings between snapshots (e.g. m95 s0 at 5e-3, cut 2: 0.60, 1.02, 0.11, 0.30 at batches 300, 500, 1000, 1500).
+- **Overshoot at 5e-3.** On s2 the predictor's projection onto its own target reaches ρ = 5.6–21.7 at cuts 2–4 by batches 1000–1500 (ĝ far larger than the episode-specific target), and credit is 0.00–0.04 at every cut.
+- **s2 still never solves.** Only K = 5 at 1e-3 solved it (883).
+
+**Reading (likely cause, not tested).** K steps refit this batch's fixed targets, recomputing the gradient each step, so they converge on them. One large step only goes further along the first gradient and can overshoot. The predictor's output becomes the next round of bootstrapped targets, so any overshoot feeds back. Three seeds, indicative only.
+
+**Follow-ups.** Keep K > 1 at lr 1e-3. If its cost matters, try K = 2–3.
+
+### 2026-12-15 — A bigger predictor tracks drifting targets better, but only with several steps per batch
+
+**Question.** Does a bigger predictor follow the moving (bootstrapped) targets better in training? Can it replace extra predictor steps?
+
+**Method.** Scratch replay, norm clamp, lr 1e-3; predictor 64 probes × 3 layers × d = 128 (current: 16 × 1, default d), K = 1 and K = 5; s2 and m95 s0, s3; 1610 batches. Tracking = ρ vs T at each snapshot: the share of the current batch's episode-specific target the live predictor captures. Below, mean over cuts 2–10 (each clipped to [0, 1.5] so a blow-up can't average out) / cut 10 alone (exact target) / credit vs G at cut 2.
+
+| Run | b300 | b500 | b1000 | b1500 | Solved |
+|---|---|---|---|---|---|
+| s2 small K1 | 0.34 / 0.20 / 0.00 | 0.44 / 0.42 / 0.00 | 0.46 / 0.10 / 0.18 | 0.50 / 0.04 / 0.01 | never |
+| s2 big K1 | 0.35 / 0.72 / 0.00 | 0.25 / 0.26 / 0.01 | blow-up / 0.00 / 0.00 | blow-up / 0.00 / 0.00 | never |
+| s2 small K5 | 0.81 / 1.00 / 0.70 | 0.71 / 0.96 / 0.13 | 0.97 / 0.99 / 0.91 | 0.65 / 0.78 / 0.16 | 883 |
+| s2 big K5 | 0.96 / 0.96 / 0.95 | 0.94 / 0.96 / 0.72 | 0.97 / 0.93 / 0.93 | 0.46 / 0.86 / 0.03 | 869 |
+| m95 s0 small K1 | 0.91 / 0.85 / 0.72 | 0.95 / 1.00 / 0.72 | 0.46 / 0.00 / 0.04 | 0.92 / 1.29 / 0.77 | 1005 |
+| m95 s0 big K1 | 0.95 / 0.95 / 0.96 | 0.74 / 0.57 / 0.35 | 0.94 / 0.81 / 1.05 | 0.82 / 0.62 / 0.35 | 999 |
+| m95 s0 small K5 | 0.96 / 0.97 / 0.91 | 0.84 / 0.85 / 0.30 | 0.92 / 0.92 / 0.80 | 0.83 / 0.63 / 0.10 | 1002 |
+| m95 s0 big K5 | 0.98 / 0.99 / 0.89 | 1.01 / 1.05 / 1.19 | 1.00 / 1.00 / 0.97 | 1.03 / 1.06 / 1.19 | 994 |
+| m95 s3 small K1 | 0.78 / 0.93 / 0.44 | 0.83 / 0.87 / 0.70 | 0.86 / 0.85 / 0.58 | 0.91 / 1.03 / 0.65 | 771 |
+| m95 s3 big K1 | 0.78 / 0.97 / 0.51 | 0.79 / 0.94 / 0.55 | 0.83 / 0.78 / 0.53 | 0.68 / 0.36 / 0.68 | 1033 |
+| m95 s3 small K5 | 0.97 / 0.99 / 0.93 | 0.76 / 0.91 / 0.43 | 0.94 / 1.07 / 1.18 | 0.59 / 0.00 / −0.05 | 789 |
+| m95 s3 big K5 | 1.00 / 1.01 / 0.96 | 0.98 / 0.98 / 0.89 | 0.94 / 1.11 / 0.87 | 0.70 / 1.03 / 0.47 | 815 |
+
+"Blow-up": s2 big K1 has ρ vs T of 5–20 at cuts 2–6 at batches 1000–1500, the same overshoot as small K1 at lr 5e-3.
+
+- **Big K1 tracks no better than small K1,** and on s2 it blows up. Size does not replace steps.
+- **Big K5 tracks best through batch 1000:** mean 0.94–1.01 on every seed (small K5 0.71–0.97). The batch-500 drop is gone: cut-2 credit at batch 500 is 0.72 / 1.19 / 0.89 against 0.13 / 0.30 / 0.43.
+- **After the solve it still drops on s2 and m95 s3** (batch 1500, mean 0.46 and 0.70). G itself changes fast there (2026-12-14), so this is expected.
+- **Solve batches unchanged:** 869 / 994 / 815 vs 883 / 1002 / 789. c50 solves at about `bptt` speed already.
+- **Cost (1610 batches, 3 runs in parallel):** small K1 ~5.3 min (timed on the lr 3e-3 runs), big K1 ~7.9, small K5 ~6.4, big K5 ~14.6 (2.3× small K5).
+
+**Reading (likely cause, not tested).** Tracking a moving target is an optimisation-speed problem. With several steps on the same targets, the bigger network gets closer in the same number of steps; with one step, the step size bounds progress whatever the size. Three seeds, indicative only.
+
+**Follow-ups.** On a harder testbed with many distinct episodes, compare small K5 and big K5, including time per batch; try K = 2–3 with the big predictor.
+
+### 2026-12-15 — `output_clamp` and `predictor_steps` in the main code; norm-clamp arms queued on c50 d1
+
+**Change.**
+- `SyntheticGradientConfig.output_clamp`: `"element"` (default, unchanged) or `"norm"`: each sample's whole ĝ scaled by 5·tanh(r/5)/r, r = its RMS over the full state (`bound_output` in `SyntheticGradientPredictors.py`, both predictors).
+- `SyntheticGradientConfig.predictor_steps` (default 1): after the usual predictor step, the extension refits the batch's kept training rows to the same targets K − 1 more times (`SG_ModuleManager.refit_loss`; the windows' rows are pooled, contexts padded, each row weighted as in its window's loss). Logs `sg/refit_loss`.
+- Checks: tests for both (46 pass). `output_clamp="norm"`, `predictor_steps=5` on c50 m95 s0 reproduces the scratch run's losses over 120 batches (max difference 0.002, GPU noise).
+- Bug caught on the way: at ĝ = 0 (zero-initialised heads) the norm's sqrt had an infinite gradient and the first batch went NaN. The norm is now clamped before the sqrt.
+
+**Runs queued.** `experiments.xmaze_c50_d1`, new block at indices 120–159 (earlier indices unchanged): `probe_normclamp`, `probe_bal_normclamp`, `full_normclamp`, `full_bal_normclamp`, 10 seeds each, 5000 batches. Each differs from its existing arm only in `output_clamp="norm"` (`predictor_steps` = 1). Running locally (queue `c50_d1_normclamp`, 3 at a time), logging to wandb `xmaze_c50_d1_sg`.
+
+**Results** (all 40 finished, no failures; ~4 h). Solved = 50-batch rolling train loss first below 0.006; held = final 100-batch mean below 0.006. cos_c = `sg/cos_centred` averaged over batches 0–500 / 500–1500 / 1500–5000; ρ = `sg/balance_rho`, same windows.
+
+| Arm | Solved | Held | Median solve | cos_c | ρ |
+|---|---|---|---|---|---|
+| `bptt` | 10/10 | 9 | 924 | | |
+| `no_sg` | 6/10 | 6 | 2668 | | |
+| `probe` | 1/10 | 1 | 1463 | 0.68 / 0.72 / 0.76 | |
+| `probe_normclamp` | 4/10 | 4 | 2748 | 0.76 / 0.74 / 0.78 | |
+| `probe_bal` | 4/10 | 3 | 1737 | 0.70 / 0.80 / 0.72 | 0.57 / 0.62 / 0.54 |
+| `probe_bal_normclamp` | 5/10 | **5** | 1746 | **0.81 / 0.85 / 0.89** | 0.66 / 0.73 / 0.76 |
+| `full` | 1/10 | 1 | 1625 | 0.59 / 0.71 / 0.48 | |
+| `full_normclamp` | 0/10 | 0 | – | 0.58 / 0.65 / 0.46 | |
+| `full_bal` | 7/10 | 5 | 2935 | 0.59 / 0.68 / 0.79 | 0.49 / 0.56 / 0.68 |
+| `full_bal_normclamp` | 7/10 | **2** | 2313 | 0.61 / 0.69 / 0.73 | 0.52 / 0.60 / 0.63 |
+
+- **Probe arms: better with the norm clamp.** Held 1 → 4 (`probe`) and 3 → 5 (`probe_bal`); every solved norm-clamp probe run held (`probe_bal_normclamp`: 4 of 5 below the cutoff for the whole rest of the run, the fifth 98%). cos_c and ρ rise for `probe_bal`: the predictor fits the episode-specific part better.
+- **Full arms: worse.** `full` 1 → 0. `full_bal` solves as often (7/10) but 5 of its 7 solved runs lose it again (final loss back at ~0.014), against 2 of 7 with the elementwise clamp. cos_c is unchanged for the full arms. Not investigated; the elementwise clamp may act as a stabiliser for the full predictor's MLP output.
+- **Every SG arm is still well behind `bptt`, and the best (`probe_bal_normclamp`, 5 held) does not beat `no_sg` (6 held), though it solves faster (median 1746 vs 2668).**
+- **10 seeds:** 1 vs 4 and 3 vs 5 are not significant on their own (Fisher exact p ≈ 0.3 and 0.65). The probe direction agrees with c50 d2.
+
+**Follow-ups.**
+- `probe_bal` with the norm clamp and `predictor_steps` = 5 (and the big predictor) on d1: on c50 d2 most of the gain came from the extra steps.
+- Keep the elementwise clamp for the full predictor until the post-solve loss with the norm clamp is understood.
+
+### 2026-12-15 — Solve-then-lose on c50 d1: a brief touch of the solution while ĝ falls behind
+
+**Question.** Why do some SG runs solve and then lose it (mostly full predictor, sometimes probe)?
+
+**Method.** wandb histories of the 8 SG arms on c50 d1 (elementwise and norm clamp, 80 runs). "Lost": solved, final 100-batch loss > 0.006 (7 runs: `full_bal` s8, s9; `full_bal_normclamp` s2, s6, s7, s9; `probe_bal` s9). Event = first batch after the solve where the 50-batch rolling loss rises above 0.006 and stays there 200 batches. Held runs: reference point at solve + 800. Means over windows −600..−300, −300..−50, −50..+50, +50..+300 around the event.
+
+**Results.**
+- **Most losses come within 50–260 batches of the first solve,** from a loss that only just crossed the cutoff (0.003–0.011 in the 250 batches before; most held runs are at 0.0003–0.002 by 800 batches after solving). Only `full_bal_normclamp` s7 held for long (2150 batches) before losing it.
+- **Around the event the targets jump and ĝ falls behind.**
+  - `sg/target` (mean |target| in `g_scale` units) is 1.1–7.6 just before and at the event in 6 of 7 lost runs (not `full_bal_normclamp` s9). In held runs it is mostly below 1; the clearest exception is `full_bal` s3 (3–7), which solved only at batch 4831 and was still settling.
+  - cos_c drops from 0.81–0.87 to 0.48–0.65 in the 250 batches after the event in 5 of 7 lost runs.
+  - |ĝ| / |target| overshoots to 1.1–2.0 in 5 of 7, against 0.8–1.05 in most held runs.
+  - No held run's cos_c drops by more than about 0.1 around its reference point.
+
+**Reading (hypothesis, not tested).** A partial solution is a fast-changing point: the true gradient at the cuts changes faster than the predictor tracks (as at c50 d2, 2026-12-14). For a few hundred batches the write path gets a wrong ĝ, and at d1 ĝ is its only teacher, so nothing corrects it. The full predictor fits the episode-specific part worse (cos_c 0.6–0.7 against 0.8–0.9), so it starts closer to the edge. The logs cannot separate cause from effect: cos_c could fall because the solution is already decaying. The norm clamp may hurt the full arms here because the elementwise clamp caps ĝ exactly when targets spike above 5 `g_scale` units.
+
+**Follow-ups.**
+- `predictor_steps` = 5 on `full_bal` and `probe_bal` (d1): does faster tracking reduce losses?
+- From a checkpoint just before an event: replay with ĝ vs with the true gradient on the write path (`sg_ground_truth`) to separate cause and effect.
+
 ---
 
 ## 4. Lessons and design principles (for the write-up)
@@ -1276,7 +1558,7 @@ The default init has bias 0 and gives m ≈ 0.3 at the start. "Held" means the f
 12. **Train the predictor only where its output is used.** Rows whose ĝ is never injected (W_0, mid-window states) still shape the parameters every row shares. A row with an input common to all episodes (W_0) teaches a constant, and that constant leaks into the cuts as a shared push. Dropping those rows fixed the corridor-11 failures without centring (2026-12-09).
 13. **`torch.autograd.grad` fires `retain_grad` hooks.** An auxiliary `autograd.grad` call silently adds into the `.grad` of every retained tensor on its path. Wrap such calls in `grads_preserved`.
 14. **A predictor can succeed with no credit at all.** The full predictor's ĝ was under 0.3% cue-dependent in its "successes"; its shared push just happened to point somewhere harmless. Measure against the true gradient before crediting a predictor.
-15. **Inject the parts of ĝ in the proportions the targets have.** An MSE predictor keeps the easy, shared part of its target and shrinks the uncertain, episode-specific part. Injected as is, that over-weights the shared push compared with the true gradient. Scaling the shared part by the fraction of the specific part captured (ρ) restored the balance and took c50 from 4/10 to 9/10, with no assumption that the true mean is 0 (2026-12-10).
+15. **Inject the parts of ĝ in the proportions the targets have.** An MSE predictor keeps the easy, shared part of its target and shrinks the uncertain, episode-specific part. Injected as is, that over-weights the shared push compared with the true gradient. Scaling the shared part by the fraction of the specific part captured (ρ) restored the balance and took c50 from 4/10 to 9/10, with no assumption that the true mean is 0 (2026-12-10). More precisely, the mean term is about right; what is shrunk is the covariance term, through which episode-specific credit reaches shared parameters. Balancing scales the correct term down to match, so the injection is about ρ × the truth. The batch mean stands in for "what the predictor can see", which holds only with few, aligned episodes (2026-12-14).
 16. **Delaying injection is not neutral.** Warm-ups with injection off cost 1000 batches of `no_sg`-like training, and they hurt on c50 both times (1/10, 4/10) even when the predictor was already good.
 17. **Check the SG's direction against the state it is injected at.** A ĝ with a component along −h makes the linear surrogate reward growing the state. Through gates near 1 that becomes an undamped integrator, and the bootstrapped targets then escalate without bound. Monitor cos(ĝ, h) (`sg/cos_state`). Removing that component at injection (`inject_orthogonal`) took the full predictor from 9/10 to 0/10 diverged (2026-12-10). Normalising the targets treats only the symptom.
 18. **Show the predictor what differs, not what is shared.** A cue that is a tiny fraction of the input energy is fitted badly however much capacity there is. Removing the shared per-position part of the full predictor's input raised its cue fit from 0.14 to 0.58, and with balanced injection took c50 from 0/10 to 7/10 held (2026-12-10). The probe predictor gets the same effect by reading the memory through the model's own normalised retrieval.
@@ -1307,7 +1589,7 @@ The default init has bias 0 and gives m ≈ 0.3 at the start. "Held" means the f
   - `probe_v4` 17/20, gate blocking 18/20, centred 20/20.
   - Centred is about `bptt` speed and about 2× faster than `no_sg`.
   - At `detach_every=1` the write path is trained by ĝ alone.
-- [ ] **A general replacement for centring.** *2026-12-09: `train_rows="cuts"` gets 20/20 on corridor 11 with no assumption about the mean, at about 1.3× centred's solve time. On c50 (5 cuts) it gets 4/10, about `no_sg`; centring still 6/6.* *2026-12-10: **balanced injection** (`inject_balanced`, with memory-conditioned probes and cut rows) gets 20/20 on c11 (median 348) and 9/10 on c50 (median 2206), with no zero-mean assumption. Still open: the memcond_cuts + centred control, to tell whether ρ > 0 beats centring, and a task with a real shared credit (a nonzero true mean), where centring should fail and balanced should not.* Centring assumes the true gradient's batch mean is about 0 (all credit episode-specific). That holds for a balanced 2-cue T-maze, not in general: shared credit such as "write harder" or "store feature X" is real, imbalanced contexts break it, and it needs aligned batches. Options:
+- [ ] **A general replacement for centring.** *2026-12-09: `train_rows="cuts"` gets 20/20 on corridor 11 with no assumption about the mean, at about 1.3× centred's solve time. On c50 (5 cuts) it gets 4/10, about `no_sg`; centring still 6/6.* *2026-12-10: **balanced injection** (`inject_balanced`, with memory-conditioned probes and cut rows) gets 20/20 on c11 (median 348) and 9/10 on c50 (median 2206), with no zero-mean assumption. Still open: the memcond_cuts + centred control, to tell whether ρ > 0 beats centring, and a task with a real shared credit (a nonzero true mean), where centring should fail and balanced should not.* *2026-12-14: balanced injection itself relies on 2 aligned episodes per batch. See that entry for its limits and for a memory-blind baseline version.* Centring assumes the true gradient's batch mean is about 0 (all credit episode-specific). That holds for a balanced 2-cue T-maze, not in general: shared credit such as "write harder" or "store feature X" is real, imbalanced contexts break it, and it needs aligned batches. Options:
   - predict ḡ with a separate, conservatively scaled or validated head;
   - inject the mean only once its fit is good;
   - keep global parameters on task gradients only.
@@ -1324,6 +1606,21 @@ The default init has bias 0 and gives m ≈ 0.3 at the start. "Held" means the f
     - or compute the trunk and heads inside the per-sample `vmap`, between `vjp` and the pullback.
   - Not worth it now (16 probes, small MLP memory; the saving is roughly 10–25% of the predictor's own time). With thousands of probes on a larger memory it could matter. Profile first, and keep `test_probe_gradients_match_autograd_for_mlp_memory` as the check.
 - [ ] **A harder testbed under the m = 0.95 init (next).** On c50, `no_sg_m95` solves 10/10, so SG now only adds speed (about 1.9×). Candidates: corridor 100, `detach_every=1`, or distractor observations. Also decide whether m = 0.95 becomes the default init for all arms, and rerun `bptt` with it.
+- [ ] **Mask finished episodes in the SG path** (2026-12-14). Rows whose episode has ended are still injected, enter the batch mean and train the predictor on zero targets. Needed before any variable-length dataset.
+- [ ] **Test whether ḡ ≈ T̄ in direction**, which balanced injection assumes (2026-12-14). Add an oracle metric cos(mean H, mean G) per position; the oracle stores the cue-difference cosine, not this one. If it fails, generalise: ρ_mean = ⟨ḡ, T̄⟩ / ‖T̄‖², and scale the mean by ρ / ρ_mean.
+- [ ] **Is balancing still needed late in training?** ρ plateaus at about 0.55–0.75 (2026-12-14). Run balanced injection, then switch to plain (ρ := 1) once the run has solved or from batch 2000, and see whether runs still hold. Also measure ρ against the true gradient in the oracle, not only against the bootstrapped targets.
+- [x] **Why ρ (≈ R²) plateaus below 1** (2026-12-14). *Answered the same day: the elementwise output clamp plus slow tracking of moving targets, not representation (see the last 2026-12-14 entry).* Tests:
+  - Freeze the model at a solved checkpoint and keep training the predictor, with bootstrapping on. If ρ → 1, the cause is tracking moving targets; if it stays at about 0.7, it is representation or aliasing.
+  - Log ρ per position. If bootstrapping is the cause, ρ should fall with distance from the last cut.
+  - Add a position input or per-position heads, mainly for the full predictor. The context-conditioned probe arms already see absolute time through the context's time embedding; per-position ρ would show whether they use it.
+- [ ] **Preserve credit scale along the bootstrap chain** (2026-12-14: the attenuation is about 0.6–0.9 per link against the truth). Options:
+  1. **De-shrink only the bootstrap.** Keep the balanced injection into the model, but bootstrap the targets with ḡ + ĝ_c/ρ, capped (e.g. at 1/√ρ, which matches the norm). This uses the `target_correction` mechanism already used for `bootstrap_discount`.
+     - Risk: ρ is measured against bootstrapped targets and may *under*-estimate how much signal is captured (observed about 0.86 per link vs ρ ≈ 0.75 on s2). 1/ρ would then give a per-link gain above 1, which is the escalation route of lesson 17. This is especially risky with retention near 1 (m = 0.95).
+  2. **Calibrate against occasional ground truth.** Every N batches, run full BPTT on a few episodes and correct per position by 1/c_k, where c_k = ⟨ĝ_k, G_k⟩/‖G_k‖².
+  3. **Fewer links.** Use n-step targets / overlapping windows (truncated BPTT with k2 > k1), so the chain has L/n links rather than L.
+  4. **Raise ρ itself.** See the item above.
+  - Whichever is tried, check it against the oracle's per-cut credit fraction: it should flatten without rising above 1. Monitor `sg/target` and `g_scale` for escalation.
+- [ ] **A testbed that breaks the 2-aligned-episodes assumption:** more than 2 cues (`possible_instructions`), mixed corridor lengths in one batch, distractors. Compare balanced injection with the memory-blind baseline version (2026-12-14). This could double as the "real shared credit" task above.
 - [ ] **Per-token gates.** The retention gates are currently averaged over the chunk's tokens (`mean(dim=1)`); see the TODO in `TitansMemory.write`.
 - [ ] **Multiple inner steps per write**, or a smaller `mini_batch_len`, for a better-conditioned fit. This trades compute and graph depth.
 

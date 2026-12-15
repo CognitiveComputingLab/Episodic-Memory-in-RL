@@ -64,6 +64,16 @@ class WindowData:
     context_mask: Optional[Tensor]  # [rows, T], True = padding
 
 
+@dataclass
+class RefitRows:
+    """One window's predictor training rows, kept for predictor_steps > 1. Targets are already in g_scale units."""
+    state: State                    # predictor inputs, name -> [rows, *shape]
+    context: Optional[Tensor]       # [rows, T, d]
+    context_mask: Optional[Tensor]  # [rows, T], True = padding
+    target: State
+    weight: Tensor                  # [rows]: sum over rows of weight x squared error = the window's predictor loss
+
+
 @contextmanager
 def grads_preserved(tensors: list[Tensor]) -> Iterator[None]:
     """torch.autograd.grad also fires retain_grad hooks, so an auxiliary autograd.grad call would add its gradient
@@ -89,6 +99,24 @@ def without_component_along(g: Tensor, h: Tensor) -> Tensor:
     dims = tuple(range(1, g.dim()))
     along = (g * h).sum(dims, keepdim=True) / h.pow(2).sum(dims, keepdim=True).clamp(min=1e-30)
     return g - along * h
+
+
+def pool_contexts(rows: list[RefitRows]) -> tuple[Optional[Tensor], Optional[Tensor]]:
+    """Concatenate the windows' contexts, padded to one length; a window without one is all padding."""
+    present = [r.context for r in rows if r.context is not None]
+    if not present:
+        return None, None
+    length, ref = max(c.shape[1] for c in present), present[0]
+    contexts, masks = [], []
+    for r in rows:
+        n = r.weight.shape[0]
+        context = r.context if r.context is not None else ref.new_zeros(n, 0, ref.shape[2])
+        mask = r.context_mask if r.context_mask is not None else \
+            torch.zeros(n, context.shape[1], dtype=torch.bool, device=ref.device)
+        pad = length - context.shape[1]
+        contexts.append(F.pad(context, (0, 0, 0, pad)))
+        masks.append(F.pad(mask, (0, pad), value=True))
+    return torch.cat(contexts), torch.cat(masks)
 
 
 def flat(state: State) -> Tensor:
@@ -132,6 +160,8 @@ class SG_ModuleManager(nn.Module):
         self.centre_input = config.full_centre_input
         self.bootstrap_discount = config.bootstrap_discount     # None: follows injection_scale
         self.train_cuts_only = config.train_rows == "cuts"
+        self.keep_rows = config.predictor_steps > 1
+        self.refit_rows: list[RefitRows] = []       # this batch's training rows, for the extra predictor steps
 
         self.tracked_states: list[TrackedState] = []
         self.position = 0           # index of the next chunk in the current episode
@@ -248,23 +278,38 @@ class SG_ModuleManager(nn.Module):
             scale = self.g_scale[data.position]                         # [rows]
 
         target = {n: t / scale.view(-1, *[1] * (t.dim() - 1)) for n, t in data.target.items()}
-        pred = self.predictor(self._predictor_input(data.state, data.position), data.context, data.context_mask)
+        inputs = self._predictor_input(data.state, data.position)
+        pred = self.predictor(inputs, data.context, data.context_mask)
         # MSE, not Huber: the synthetic gradient must estimate the conditional *mean* gradient.
         # Huber regresses towards a median on heavy-tailed targets, biasing/shrinking the large components.
         sq_err = {n: (pred[n] - target[n]).pow(2) for n in pred}
-        if self.train_cuts_only:
-            # Rows are equal-sized, so this is the MSE over cut rows. A window without any (the first, at W_0) gives a
-            # zero loss that is still attached to the graph.
-            row_err = sum(e.flatten(1).sum(1) for e in sq_err.values())
-            loss = (row_err * data.boundary).sum() / (data.boundary.sum() * row_err.new_tensor(row_count)).clamp(min=1)
-        else:
-            loss = sum(e.sum() for e in sq_err.values()) / sum(e.numel() for e in sq_err.values())
+        # Rows are equal-sized. With train_rows="cuts" this is the MSE over cut rows; a window without any (the first,
+        # at W_0) gives a zero loss that is still attached to the graph.
+        used = data.boundary if self.train_cuts_only else torch.ones_like(data.boundary)
+        weight = used.float() / (used.sum() * row_count).clamp(min=1)
+        loss = (sum(e.flatten(1).sum(1) for e in sq_err.values()) * weight).sum()
+        if self.keep_rows and bool(used.any()):
+            keep = lambda t: None if t is None else t[used].detach()
+            self.refit_rows.append(RefitRows(
+                state={n: t[used] for n, t in inputs.items()}, context=keep(data.context),
+                context_mask=keep(data.context_mask), target={n: t[used] for n, t in target.items()}, weight=weight[used]))
 
         with torch.no_grad():
             if self.inject_balanced:
                 self._accumulate_balance(data, pred, target)
             self._add_metrics(metrics, data, pred, target, sq_err)
         return loss
+
+    def refit_loss(self) -> Optional[Tensor]:
+        """The batch's predictor loss recomputed on its kept rows and fixed targets (the sum of its windows' losses)."""
+        rows = self.refit_rows
+        if not rows:
+            return None
+        context, context_mask = pool_contexts(rows)
+        pred = self.predictor({n: torch.cat([r.state[n] for r in rows]) for n in rows[0].state}, context, context_mask)
+        target = {n: torch.cat([r.target[n] for r in rows]) for n in rows[0].target}
+        row_err = sum((pred[n] - target[n]).pow(2).flatten(1).sum(1) for n in pred)
+        return (row_err * torch.cat([r.weight for r in rows])).sum()
 
     def _accumulate_balance(self, data: WindowData, pred: State, target: State) -> None:
         """This batch's <ghat_c, target_c> and |target_c|^2 per position, on cut rows (where ghat is injected)."""
@@ -290,6 +335,7 @@ class SG_ModuleManager(nn.Module):
         self.g_scale.copy_(torch.where(seen, ema, self.g_scale))
         self.batch_sq.zero_()
         self.batch_count.zero_()
+        self.refit_rows = []
         if self.inject_balanced:
             seen = self.batch_rho_den > 0
             estimate = (self.batch_rho_num / self.batch_rho_den.clamp(min=1e-30)).clamp(0, 1)
@@ -469,6 +515,18 @@ class SyntheticGradientExtension(TrainingExtension):
     def after_batch(self, trainer: BaseTrainer, primary_loss: float) -> None:
         torch.nn.utils.clip_grad_norm_(self.optim_params, 1.0)
         self.optimizer.step()
+        # predictor_steps > 1: refit the batch's rows to the same targets (they are not recomputed)
+        for step in range(self.config.predictor_steps - 1):
+            losses = [loss for m in self._managers() if (loss := m.refit_loss()) is not None]
+            if not losses:
+                break
+            loss = torch.stack(losses).sum()
+            self.optimizer.zero_grad()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(self.optim_params, 1.0)
+            self.optimizer.step()
+            if step == self.config.predictor_steps - 2:
+                self.metrics.add("refit_loss", loss, 1)     # before the last step: how far the refit got
         for manager in self._managers():
             manager.end_batch()
         self.batches_done += 1

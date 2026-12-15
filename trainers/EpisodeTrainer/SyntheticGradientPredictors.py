@@ -1,6 +1,6 @@
 from functools import partial
 from math import prod
-from typing import Callable, Optional
+from typing import Callable, Literal, Optional
 
 import torch
 import torch.nn as nn
@@ -14,31 +14,51 @@ State = dict[str, Tensor]                       # name -> [b, *shape]
 ReadFn = Callable[[State, Tensor], Tensor]      # (one sample's memory weights, queries [n, d]) -> reads [n, d]
 
 
+OutputClamp = Literal["element", "norm"]
+
+
 def soft_clamp(g: Tensor) -> Tensor:
     """Bound the predicted gradient to about ±5 (in g_scale units) while staying smooth."""
     return 5 * torch.tanh(g / 5)
 
 
+def bound_output(ghat: State, mode: OutputClamp) -> State:
+    """Bound ghat (in g_scale units) smoothly at about 5.
+
+    "element": each entry separately. Changes the direction when the target's energy sits in a few large entries, which
+    capped the episode-specific share ghat could capture at the last cut at 0.48-0.84 on c50 (log, 2026-12-14).
+    "norm": scale each sample's whole ghat so its RMS over the full state stays below about 5. Keeps the direction.
+    """
+    if mode == "element":
+        return {name: soft_clamp(g) for name, g in ghat.items()}
+    count = sum(g[0].numel() for g in ghat.values())
+    # Clamp before the sqrt: the predictor starts at ghat = 0 (zero-initialised heads), where sqrt's gradient is infinite
+    rms = (sum(g.flatten(1).pow(2).sum(1) for g in ghat.values()) / count).clamp(min=1e-24).sqrt()     # [b]
+    factor = 5 * torch.tanh(rms / 5) / rms
+    return {name: g * factor.view(-1, *[1] * (g.dim() - 1)) for name, g in ghat.items()}
+
+
 class SG_Predictor(nn.Module):
     """Contract shared by the predictors:
 
-        forward(state, context, context_mask) -> ghat, per state tensor, soft-clamped, in g_scale units
+        forward(state, context, context_mask) -> ghat, per state tensor, bounded (bound_output), in g_scale units
 
     state: name -> [b, *shape], detached.  context: [b, T, d] detached tokens of the chunk whose writes produced each
     state, or None.  context_mask: [b, T], True = padding.  Predictors that don't use the context ignore it.
     `last_stats` holds detached scalar diagnostics from the most recent forward (empty if the predictor has none).
     """
 
-    def __init__(self) -> None:
+    def __init__(self, output_clamp: OutputClamp = "element") -> None:
         super().__init__()
+        self.output_clamp: OutputClamp = output_clamp
         self.last_stats: dict[str, Tensor] = {}
 
 
 class FullStatePredictor(SG_Predictor):
     """MLP on the whole flattened state: 2P -> 32 -> 2P. Parameter count grows with the memory size."""
 
-    def __init__(self, trackable: SG_Trackable) -> None:
-        super().__init__()
+    def __init__(self, trackable: SG_Trackable, output_clamp: OutputClamp = "element") -> None:
+        super().__init__(output_clamp)
         self.shapes = trackable.sg_shapes()
         p = sum(prod(shape) for shape in self.shapes.values())
 
@@ -56,9 +76,9 @@ class FullStatePredictor(SG_Predictor):
         # <h, ghat(h/||h||)> linear in ||h||, so whenever ghat leans against h the model can lower
         # it without bound by growing the memory state (retention/momentum gates -> 1, then divergence).
         flat = torch.cat([state[name].flatten(1) for name in self.shapes], dim=1)
-        ghat = soft_clamp(self.mlp(flat))
-        pieces = ghat.split([prod(shape) for shape in self.shapes.values()], dim=1)
-        return {name: piece.view(-1, *shape) for (name, shape), piece in zip(self.shapes.items(), pieces)}
+        pieces = self.mlp(flat).split([prod(shape) for shape in self.shapes.values()], dim=1)
+        ghat = {name: piece.view(-1, *shape) for (name, shape), piece in zip(self.shapes.items(), pieces)}
+        return bound_output(ghat, self.output_clamp)
 
 
 def probe_gradients(read_fn: ReadFn, memory: State, p: Tensor, u: Tensor, u_mom: Tensor) -> State:
@@ -151,8 +171,9 @@ class ProbePredictor(SG_Predictor):
             use_context: bool,
             out_norm: bool,
             memory_conditioning: bool = False,
+            output_clamp: OutputClamp = "element",
             ) -> None:
-        super().__init__()
+        super().__init__(output_clamp)
 
         assert isinstance(trackable, MemoryModule) and isinstance(trackable, ProbeableMemory)
         # Keep only the read: storing the module itself would register it, and its weights, inside the predictor
@@ -230,16 +251,16 @@ class ProbePredictor(SG_Predictor):
                 "u_norm": u.norm(dim=-1).mean(),
                 "u_mom_norm": u_mom.norm(dim=-1).mean(),
             }
-        return {name: soft_clamp(ghat[name]) for name in self.shapes}
+        return bound_output({name: ghat[name] for name in self.shapes}, self.output_clamp)
 
 
 def build_predictor(trackable: SG_Trackable, config: SyntheticGradientConfig) -> SG_Predictor:
     if config.predictor == "full":
-        return FullStatePredictor(trackable)
+        return FullStatePredictor(trackable, config.output_clamp)
     if config.predictor == "probe":
         return ProbePredictor(
             trackable, config.n_probes, config.probe_d_model, config.probe_layers,
             use_context=config.probe_context, out_norm=config.probe_out_norm,
-            memory_conditioning=config.probe_memory_conditioning,
+            memory_conditioning=config.probe_memory_conditioning, output_clamp=config.output_clamp,
         )
     raise ValueError(f"Unknown synthetic-gradient predictor {config.predictor!r}")

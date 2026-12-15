@@ -17,6 +17,15 @@ class SyntheticGradientConfig:
     probe_memory_conditioning: bool = False
 
     predictor_lr: float = 1e-3      # step size of the predictor's own optimiser: how fast ghat learns
+    # Predictor optimiser steps per batch. Step 1 is on the batch's windows as they run; steps 2..K refit the same
+    # rows to the same (fixed) targets. The bootstrapped targets move faster than one step follows: on c50, K = 5 lifted
+    # the credit delivered at the first cut from 0.00-0.62 to 0.37-0.85 at batch 300, while one step at a 3-5x higher
+    # lr did not (log, 2026-12-14/15). Costs about 5% more time per batch per extra step there.
+    predictor_steps: int = 1
+    # How ghat is bounded (in g_scale units): "element", 5 tanh(g / 5) per entry; "norm", each sample's whole ghat
+    # scaled so its RMS stays below about 5, keeping its direction. The elementwise clamp capped the episode-specific
+    # share ghat can capture at the last cut at 0.48-0.84 on c50; "norm" at 0.99 (log, 2026-12-14/15).
+    output_clamp: Literal["element", "norm"] = "element"
     # Multiplies the surrogate <h, ghat> in the MODEL's loss.
     injection_scale: float = 1.0
     # Weight of the next boundary's ghat in each window's predictor targets: credit k cuts ahead is weighted by
@@ -68,5 +77,9 @@ class SyntheticGradientConfig:
             raise ValueError("inject_centred and inject_balanced are alternatives")
         if self.full_centre_input and self.predictor != "full":
             raise ValueError("full_centre_input applies to the full predictor only (the probe predictor reads the state)")
+        if self.predictor_steps < 1:
+            raise ValueError("predictor_steps must be >= 1")
+        if self.output_clamp not in ("element", "norm"):
+            raise ValueError(f"Unknown output_clamp {self.output_clamp!r}")
         if self.train_rows not in ("all", "cuts"):
             raise ValueError(f"Unknown train_rows {self.train_rows!r}")

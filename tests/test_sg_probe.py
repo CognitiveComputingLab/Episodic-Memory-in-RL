@@ -11,7 +11,8 @@ from configs import SyntheticGradientConfig
 from models.modules.TTT import titans_mlp, TitansMemory
 from trainers.EpisodeTrainer import SyntheticGradientExtension
 from trainers.EpisodeTrainer.SyntheticGradientExtension import MetricSums, SG_ModuleManager, injection_schedule
-from trainers.EpisodeTrainer.SyntheticGradientPredictors import ProbePredictor, probe_gradients
+from trainers.EpisodeTrainer.SyntheticGradientPredictors import (ProbePredictor, bound_output, build_predictor,
+                                                                  probe_gradients)
 
 D, B, T = 8, 3, 5
 POSITIONS = 10
@@ -484,11 +485,12 @@ class HostBlock(nn.Module):
         self.lr_proj = nn.Sequential(nn.Linear(D, 1), nn.Sigmoid())
 
 
-def run_gate_episode(mode: str) -> tuple[HostBlock, SyntheticGradientExtension]:
+def run_gate_episode(mode: str, config: SyntheticGradientConfig = PREDICTORS["probe"],
+                     ) -> tuple[HostBlock, SyntheticGradientExtension]:
     """Two windows of two chunks through the extension's hooks, as EpisodeTrainer.iter calls them."""
     torch.manual_seed(0)
     host = HostBlock()
-    extension = SyntheticGradientExtension(dataclasses.replace(PREDICTORS["probe"], gate_grads=mode))
+    extension = SyntheticGradientExtension(dataclasses.replace(config, gate_grads=mode))
     trainer = SimpleNamespace(model=host, train_config=SimpleNamespace(device="cpu"),
                               env_config=SimpleNamespace(max_ep_len=50), model_config=SimpleNamespace(context_len=5))
     extension.attach(trainer)
@@ -564,3 +566,76 @@ def test_extension_checkpoint_round_trip(name):
     assert torch.equal(restored_manager.g_scale, source_manager.g_scale)
     for a, b in zip(source_manager.predictor.parameters(), restored_manager.predictor.parameters()):
         assert torch.equal(a, b)
+
+
+def test_norm_clamp_bounds_each_sample_rms_and_keeps_its_direction():
+    torch.manual_seed(0)
+    ghat = {"a": torch.randn(4, 3, 5), "b": torch.randn(4, 7)}
+    ghat = {n: g * torch.tensor([1e-3, 1.0, 10.0, 1e3]).view(-1, *[1] * (g.dim() - 1)) for n, g in ghat.items()}
+    flat = lambda s: torch.cat([t.flatten(1) for t in s.values()], 1)
+    raw, bounded = flat(ghat), flat(bound_output(ghat, "norm"))
+    assert torch.allclose(F.cosine_similarity(raw, bounded, dim=1), torch.ones(4), atol=1e-6)   # direction kept
+    rms = bounded.pow(2).mean(1).sqrt()
+    assert rms.max() <= 5.0 + 1e-5 and rms[3] > 4.99                                                   # bounded at ~5
+    assert torch.allclose(bounded[0], raw[0], rtol=1e-4)                                       # small: unchanged
+    assert raw.abs().max() > 5 and bounded[2].abs().max() > 5     # entries may exceed 5 if the RMS does not
+    element = flat(bound_output(ghat, "element"))
+    assert element.abs().max() <= 5.0 and torch.allclose(element, 5 * torch.tanh(raw / 5))
+
+
+@pytest.mark.parametrize("name", ["full", "probe_memory"])
+def test_output_clamp_reaches_the_predictor(name):
+    memory = make_memory()
+    memory.reset_state(B)
+    write(memory)
+    state = {n: t.detach() for n, t in memory.sg_state().items()}
+    outputs = {}
+    for mode in ("element", "norm"):
+        torch.manual_seed(1)
+        predictor = build_predictor(memory, dataclasses.replace(PREDICTORS[name], output_clamp=mode))
+        assert predictor.output_clamp == mode
+        with torch.no_grad():
+            for p in predictor.parameters():
+                p.add_(30 * torch.randn_like(p))          # large enough that both bounds act
+        context = torch.randn(B, T, D)
+        outputs[mode] = torch.cat([g.flatten(1) for g in predictor(state, context).values()], 1)
+    assert outputs["element"].abs().max() <= 5.0
+    assert outputs["norm"].pow(2).mean(1).sqrt().max() <= 5.0 + 1e-5
+
+
+@pytest.mark.parametrize("train_rows", ["all", "cuts"])
+def test_refit_loss_is_the_window_loss_on_the_kept_rows(train_rows):
+    config = SyntheticGradientConfig(predictor="probe", n_probes=4, probe_d_model=16, train_rows=train_rows,
+                                     predictor_steps=2)
+    manager = sg_window(config, cut=True)
+    loss = manager.predictor_loss(MetricSums())
+    refit = manager.refit_loss()
+    assert refit is not None and loss > 0
+    assert torch.allclose(refit, loss, rtol=1e-5)
+    manager.end_batch()
+    assert manager.refit_loss() is None                  # rows are dropped at the end of the batch
+
+
+def test_predictor_steps_refit_the_batch():
+    """K steps per batch: the optimiser steps K times; the batch's rows (both windows, padded contexts) are refit."""
+    config = dataclasses.replace(PREDICTORS["probe_memory"], train_rows="all", predictor_steps=3)
+    _, extension = run_gate_episode("pass", config)
+    manager = extension._managers()[0]
+    assert len(manager.refit_rows) == 2
+    before = manager.refit_loss()
+    assert before is not None
+    extension.after_batch(SimpleNamespace(), 0.0)
+    assert all(state["step"] == 3 for state in extension.optimizer.state.values())
+    assert manager.refit_rows == []
+    assert 0 < extension.metrics.read("")["refit_loss"] < before.item()
+
+    default = run_gate_episode("pass", PREDICTORS["probe_memory"])[1]._managers()[0]
+    assert default.refit_rows == []                                      # predictor_steps = 1 keeps no rows
+
+
+def test_norm_clamp_has_finite_gradients_at_zero():
+    """The predictor starts at ghat = 0; the norm's gradient there must not be inf/NaN."""
+    raw = torch.zeros(2, 6, requires_grad=True)
+    bounded = bound_output({"a": raw}, "norm")["a"]
+    (bounded * torch.randn(2, 6)).sum().backward()
+    assert raw.grad is not None and torch.isfinite(raw.grad).all()
