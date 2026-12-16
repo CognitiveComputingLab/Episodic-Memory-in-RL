@@ -5,7 +5,7 @@ import torch.nn as nn
 
 from models.DT import DT_Config
 from models.RATE import RATE
-from models.modules.Transformer import TransformerBlock
+from models.modules.Transformer import TransformerBlock, grouped_causal
 
 @dataclass
 class RATE_Config(DT_Config):
@@ -16,8 +16,11 @@ class RATE_Config(DT_Config):
     def get_model(self, env_config: EnvConfig):
         from models.DT.embeddings import ActionEmbed, RTG_Embed, StateEmbed, TimeEmbed, ActionUnembed
 
+        # The memory tokens come before the (r, s, a) tokens. Without `persistent`, the mask counts its groups of three
+        # from the first memory token, and (unless their number is a multiple of 3) lets a state token see its own action.
         blocks = nn.ModuleList([
-            TransformerBlock(self.context_len * 3 + self.num_memory_tokens * 2, self.embed_dim, self.heads)
+            TransformerBlock(self.context_len * 3 + self.num_memory_tokens * 2, self.embed_dim, self.heads,
+                             mask_fn=grouped_causal(persistent=self.num_memory_tokens))
             for _ in range(self.layers)
         ])
 

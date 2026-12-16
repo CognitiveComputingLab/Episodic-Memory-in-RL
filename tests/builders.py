@@ -20,5 +20,5 @@ MODEL_CONFIGS = {
     "DT": DT_Config(**_BASE),
     "DTi": DTI,
     "ELMUR": ELMUR_Config(**_BASE, elmur_layers=[0], num_memory_tokens=2, lr=0.5),
-    "RATE": RATE_Config(**_BASE, num_memory_tokens=3, mem_heads=1),
+    "RATE": RATE_Config(**_BASE, num_memory_tokens=4, mem_heads=1),      # not a multiple of 3: see RATE_Config
 }

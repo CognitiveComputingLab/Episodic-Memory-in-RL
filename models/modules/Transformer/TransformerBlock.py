@@ -1,14 +1,16 @@
 import torch.nn as nn
 from torch import Tensor
 
-from models.modules.Transformer import Attention
+from models.modules.Transformer import Attention, grouped_causal
+from models.modules.Transformer.Attention import MaskFn
 
 class TransformerBlock(nn.Module):
 
-    def __init__(self, w_size: int, e_dim: int, heads: int, ff_mult: int = 4) -> None:
+    def __init__(self, w_size: int, e_dim: int, heads: int, ff_mult: int = 4,
+                 mask_fn: MaskFn = grouped_causal()) -> None:
         super().__init__()
 
-        self.attention = Attention(w_size, e_dim, heads)
+        self.attention = Attention(w_size, e_dim, heads, mask_fn)
         self.ffn = nn.Sequential(
             nn.Linear(e_dim, e_dim * ff_mult),
             nn.GELU(),
