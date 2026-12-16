@@ -136,10 +136,10 @@ class Trainer:
 
     def _configs(self) -> dict[str, dict[str, Any]]:
         return {
-            "model": self.model_config.__dict__,
-            "env": self.env_config.__dict__,
-            "train": asdict(self.train_config),         # asdict: nested configs (synthetic_grads) log as dicts
-            "dataset": self.dataset_config.__dict__,
+            "model": asdict(self.model_config),
+            "env": asdict(self.env_config),
+            "train": asdict(self.train_config),
+            "dataset": asdict(self.dataset_config),
         }
 
     def _checkpoint(self, batch: int) -> dict[str, Any]:

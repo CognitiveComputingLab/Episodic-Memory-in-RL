@@ -1,12 +1,11 @@
 """Whole training runs on a toy environment: every dataset and model, staggered streams, checkpointing and resuming."""
 import dataclasses
 import sys
-from types import SimpleNamespace
 
 import pytest
 import torch
 
-from configs import SyntheticGradientConfig
+from configs import EnvConfig, SyntheticGradientConfig
 from datahandling.datasets.configs import EpisodeDatasetConfig, EpisodeStreamConfig, SubsequenceDatasetConfig
 from tests.builders import CONTEXT_LEN, DTI, ENV, MODEL_CONFIGS, make_trainer
 from tests.test_data import OBS, ToySource
@@ -16,11 +15,21 @@ from trainers import Trainer
 SG = SyntheticGradientConfig(predictor="probe", n_probes=4, probe_d_model=8, probe_context=True, inject_balanced=True)
 
 
-class ToyEnvConfig(SimpleNamespace):
+@dataclasses.dataclass
+class ToyEnvConfig(EnvConfig):
     """Episodes of 4 to 11 steps; the observations are small enough to learn from."""
 
-    def __init__(self) -> None:
-        super().__init__(**{**vars(ENV), "obs_dim": OBS}, reward_scaling=1)
+    max_action: int = ENV.max_action
+    max_ep_len: int = ENV.max_ep_len
+    reward_scaling: int = 1
+
+    env_id = ENV.env_id
+    obs_dim = OBS
+    act_dim = ENV.act_dim
+    is_discrete = ENV.is_discrete
+
+    def get_env(self):
+        raise NotImplementedError("see toy_evaluation")
 
     def get_datasource(self):
         source = ToySource([11, 4, 6, 9])
