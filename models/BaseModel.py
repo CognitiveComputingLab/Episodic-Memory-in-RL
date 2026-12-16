@@ -1,5 +1,6 @@
-from abc import abstractmethod
-from typing import Any
+from abc import ABC, abstractmethod
+from contextlib import contextmanager
+from typing import Any, Iterator
 
 from gymnasium import Env
 import torch
@@ -8,21 +9,30 @@ from torch import Tensor
 
 from models import Cacheful, Stateful
 
-class BaseModel(nn.Module):
+class BaseModel(nn.Module, ABC):
+    """forward(r, s, a, t) takes at most one chunk (context_len steps) and advances the carried state.
+    Use unroll for anything longer."""
 
     def __init__(self, context_len: int) -> None:
         super().__init__()
         self.context_len = context_len
 
     @abstractmethod
-    @torch.compiler.disable
-    @torch.no_grad()
     def sample(self, env: Env, target: int) -> float:
+        """Play one episode and return its return. Leaves the carried state in an undefined condition: see preserved_state."""
         pass
-    
+
     @abstractmethod
     def loss(self, y: Tensor, pred_y: Tensor, mask: Tensor) -> Tensor:
+        """Mean loss over the steps where mask is 1."""
         pass
+
+    def unroll(self, *inputs: Tensor) -> Tensor:
+        """Run forward over a window of any length, one chunk at a time, carrying the state. Inputs are [batch, steps, ...],
+        in forward's order, and must start on a chunk boundary. Gradients flow through the whole window."""
+        steps = inputs[0].shape[1]
+        return torch.cat([self(*(x[:, i:i + self.context_len] for x in inputs))
+                          for i in range(0, steps, self.context_len)], dim=1)
 
     def reset_caches(self, batch: int) -> None:
         for module in self.modules():
@@ -44,10 +54,10 @@ class BaseModel(nn.Module):
             if isinstance(module, Stateful):
                 module.reset_state(batch)
 
-    def reset_states_at(self, indices: list[int]) -> None:
+    def reset_states_where(self, mask: Tensor) -> None:
         for module in self.modules():
             if isinstance(module, Stateful):
-                module.reset_state_at(indices)
+                module.reset_state_where(mask)
 
     def get_states(self) -> dict[str, Any]:
         return {
@@ -69,6 +79,15 @@ class BaseModel(nn.Module):
             )
         for name, module in stateful.items():
             module.set_state(state[name])
+
+    @contextmanager
+    def preserved_state(self) -> Iterator[None]:
+        """Restore the carried state on exit, e.g. around evaluation in the middle of training."""
+        state = self.get_states()
+        try:
+            yield
+        finally:
+            self.set_states(state)
 
     def detach_states(self) -> None:
         for module in self.modules():

@@ -5,7 +5,7 @@ import torch
 import torch.nn as nn
 from torch import Tensor
 
-from models import Cacheful, Stateful
+from models import Cacheful, Stateful, where_rows
 from models.DT import DecisionTransformer
 from models.sampling import chunked_cacheful_sample
 from models.modules.Transformer import CrossAttention
@@ -53,7 +53,7 @@ class RATE(DecisionTransformer, Cacheful, Stateful[Optional[Tensor]]):
         self.num_memory_tokens: int = num_memory_tokens
         self.mem_zero = nn.Parameter(torch.zeros([num_memory_tokens, embed_dim]))
         nn.init.trunc_normal_(self.mem_zero, std=1)
-        self.mem_t = None
+        self.mem_t: Optional[Tensor] = None
 
     def forward(self, r: Tensor, s: Tensor, a: Tensor, t: Tensor):
 
@@ -96,12 +96,15 @@ class RATE(DecisionTransformer, Cacheful, Stateful[Optional[Tensor]]):
 
         return self.action_head(x[:, state_idx::3, :]) * self.max_action    # Predicts actions from the states
 
-    def reset_state(self, batch: int) -> None:
-        self.mem_t = self.mem_zero.expand(batch, *self.mem_zero.shape).clone()
+    def _fresh_state(self, batch: int) -> Tensor:
+        return self.mem_zero.expand(batch, *self.mem_zero.shape).clone()
 
-    def reset_state_at(self, indices: list[int]) -> None:
-        if self.mem_t is not None:
-            self.mem_t[indices] = self.mem_zero.expand(len(indices), *self.mem_zero.shape).clone()
+    def reset_state(self, batch: int) -> None:
+        self.mem_t = self._fresh_state(batch)
+
+    def reset_state_where(self, mask: Tensor) -> None:
+        assert self.mem_t is not None
+        self.mem_t = where_rows(mask, self._fresh_state(len(mask)), self.mem_t)
 
     def get_state(self) -> Optional[Tensor]:
         return self.mem_t

@@ -11,6 +11,7 @@ from typing import Optional, cast
 
 from models import Stateful
 from models.modules.TTT import MemoryModule, SG_Trackable, ProbeableMemory
+from models.modules.TTT.TTT_Memory import where_rows_td
 
 TitansMemoryState = tuple[Optional[TensorDict],Optional[TensorDict]]
 
@@ -79,21 +80,11 @@ class TitansMemory(MemoryModule, Stateful[TitansMemoryState], SG_Trackable, Prob
         self.memory_state, self.momentum_state = self._fresh_state(batch)
         self._sg_context = []
 
-    def reset_state_at(self, indices: list[int]) -> None:
+    def reset_state_where(self, mask: Tensor) -> None:
         assert self.memory_state is not None and self.momentum_state is not None
-        fresh_mem, fresh_momem = self._fresh_state(len(indices))
-        self._sg_context = []
-        idx = torch.as_tensor(list(indices), dtype=torch.long, device=self.memory_state.device)
-
-        # Create a new state to avoid autograd issues - claude
-        self.memory_state = TensorDict(    
-            {name: t.index_copy(0, idx, fresh_mem[name]) for name, t in self.memory_state.items()},
-            batch_size=self.memory_state.batch_size,
-        )
-        self.momentum_state = TensorDict(    
-            {name: t.index_copy(0, idx, fresh_momem[name]) for name, t in self.momentum_state.items()},
-            batch_size=self.momentum_state.batch_size,
-        )
+        fresh_memory, fresh_momentum = self._fresh_state(len(mask))
+        self.memory_state = where_rows_td(mask, fresh_memory, self.memory_state)
+        self.momentum_state = where_rows_td(mask, fresh_momentum, self.momentum_state)
 
     def get_state(self) -> TitansMemoryState:
         return self.memory_state, self.momentum_state

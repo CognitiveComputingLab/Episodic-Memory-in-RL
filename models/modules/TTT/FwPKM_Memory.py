@@ -10,7 +10,7 @@ from torch.func import functional_call, grad
 
 from typing import Optional, cast
 
-from models import Stateful
+from models import Stateful, where_rows
 from models.modules.TTT import MemoryModule
 
 FwPKM_MemoryState = tuple[Optional[Tensor], Optional[Tensor]]
@@ -29,8 +29,8 @@ class FwPKM_Memory(MemoryModule, Stateful[FwPKM_MemoryState]):
         # initial values for the fast weights; copy these into your per-stream state
         self.keys = nn.Parameter(torch.randn(key_books, self.n, dim_mem // key_books))   # [c, n, d/c]
         self.values = nn.Parameter(torch.randn(N, dim_mem))                              # [N, dv]
-        self.keys_state: Optional[Tensor]
-        self.values_state: Optional[Tensor]
+        self.keys_state: Optional[Tensor] = None
+        self.values_state: Optional[Tensor] = None
 
         self.q_proj = nn.Linear(dim_in, dim_mem)
         self.kv_proj = nn.Linear(dim_in, 2*dim_mem)
@@ -107,13 +107,11 @@ class FwPKM_Memory(MemoryModule, Stateful[FwPKM_MemoryState]):
     def reset_state(self, batch: int) -> None:
         self.keys_state, self.values_state = self._fresh_state(batch)
 
-    def reset_state_at(self, indices: list[int]) -> None:
+    def reset_state_where(self, mask: Tensor) -> None:
         assert self.keys_state is not None and self.values_state is not None
-        idx = torch.as_tensor(indices, dtype=torch.long, device=self.keys_state.device)
-        fresh_k, fresh_v = self._fresh_state(len(idx))
-        # out-of-place, so tensors saved for backward are never modified
-        self.keys_state = self.keys_state.index_copy(0, idx, fresh_k)
-        self.values_state = self.values_state.index_copy(0, idx, fresh_v)
+        fresh_keys, fresh_values = self._fresh_state(len(mask))
+        self.keys_state = where_rows(mask, fresh_keys, self.keys_state)
+        self.values_state = where_rows(mask, fresh_values, self.values_state)
 
     def get_state(self) -> FwPKM_MemoryState:
         return (self.keys_state, self.values_state)

@@ -5,11 +5,11 @@ import torch.nn as nn
 from torch import Tensor
 from einops import repeat
 
-from models import Cacheful, Stateful
+from models import Cacheful, Stateful, where_rows
 from models.modules.Transformer import Attention, CrossAttention
 
 # Need to adjust for full overwrite on first iteration
-class ELMUR_Block(nn.Module, Cacheful, Stateful[Tuple[Optional[Tensor], Tensor]]):
+class ELMUR_Block(nn.Module, Cacheful, Stateful[Tuple[Optional[Tensor], Optional[Tensor]]]):
 
     def __init__(
             self, 
@@ -39,7 +39,8 @@ class ELMUR_Block(nn.Module, Cacheful, Stateful[Tuple[Optional[Tensor], Tensor]]
         self.mem_zero = nn.Parameter(torch.zeros([mem_tokens, e_dim]))    # Can maybe make it's own dim
         nn.init.trunc_normal_(self.mem_zero, std=1)
 
-        self.mem_t = None
+        self.mem_t: Optional[Tensor] = None
+        self.lru: Optional[Tensor] = None       # per row, the least recently used slot: overwritten next
         self.mem_fnn = nn.Sequential(
             nn.Linear(e_dim, e_dim * ff_mult),
             nn.GELU(),
@@ -57,7 +58,7 @@ class ELMUR_Block(nn.Module, Cacheful, Stateful[Tuple[Optional[Tensor], Tensor]]
         self.cache: Optional[Tensor] = None
 
     def forward(self, x: Tensor):
-        assert self.mem_t is not None
+        assert self.mem_t is not None and self.lru is not None
 
         x = self.norm1(x + self.attention(x))               # Self attention
         x = self.norm2(x + self.mem_to_tok(x, self.mem_t))  # Condition on memories via cross attention
@@ -100,19 +101,23 @@ class ELMUR_Block(nn.Module, Cacheful, Stateful[Tuple[Optional[Tensor], Tensor]]
         self.cache = None
         self.token_counter = 0
 
+    def _fresh_state(self, batch: int) -> Tuple[Tensor, Tensor]:
+        return (self.mem_zero.expand(batch, *self.mem_zero.shape).clone(),
+                torch.zeros(batch, dtype=torch.long, device=self.mem_zero.device))
+
     def reset_state(self, batch: int) -> None:
-        self.mem_t = self.mem_zero.expand(batch, *self.mem_zero.shape).clone()
-        self.lru = torch.zeros(batch, dtype=torch.long, requires_grad=False, device=self.mem_t.device)
+        self.mem_t, self.lru = self._fresh_state(batch)
 
-    def reset_state_at(self, indices: list[int]) -> None:
-        if self.mem_t is not None:
-            self.mem_t[indices] = self.mem_zero.expand(len(indices), *self.mem_zero.shape).clone()
-            self.lru[indices] = 0
+    def reset_state_where(self, mask: Tensor) -> None:
+        assert self.mem_t is not None and self.lru is not None
+        fresh_mem, fresh_lru = self._fresh_state(len(mask))
+        self.mem_t = where_rows(mask, fresh_mem, self.mem_t)
+        self.lru = where_rows(mask, fresh_lru, self.lru)
 
-    def get_state(self) -> Tuple[Optional[Tensor], Tensor]:
+    def get_state(self) -> Tuple[Optional[Tensor], Optional[Tensor]]:
         return self.mem_t, self.lru
 
-    def set_state(self, state: Tuple[Optional[Tensor], Tensor]) -> None:
+    def set_state(self, state: Tuple[Optional[Tensor], Optional[Tensor]]) -> None:
         self.mem_t, self.lru = state
 
     def detach_state(self) -> None:

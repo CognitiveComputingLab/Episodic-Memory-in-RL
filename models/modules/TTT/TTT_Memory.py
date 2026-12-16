@@ -8,10 +8,16 @@ from torch.func import functional_call, grad
 
 from typing import Optional, cast
 
-from models import Stateful
+from models import Stateful, where_rows
 from models.modules.TTT import MemoryModule
 
 TTT_MemoryState = Optional[TensorDict]
+
+
+def where_rows_td(mask: Tensor, new: TensorDict, old: TensorDict) -> TensorDict:
+    """where_rows for every tensor of a state."""
+    return TensorDict({name: where_rows(mask, new[name], t) for name, t in old.items()}, batch_size=old.batch_size)
+
 
 class TTT_Memory(MemoryModule, Stateful[TTT_MemoryState]):
 
@@ -47,16 +53,9 @@ class TTT_Memory(MemoryModule, Stateful[TTT_MemoryState]):
     def reset_state(self, batch: int) -> None:
         self.state = self._fresh_state(batch)
 
-    def reset_state_at(self, indices: list[int]) -> None:
+    def reset_state_where(self, mask: Tensor) -> None:
         assert self.state is not None
-        fresh = self._fresh_state(len(indices))
-        idx = torch.as_tensor(list(indices), dtype=torch.long, device=self.state.device)
-
-        # Create a new state to avoid autograd issues - claude
-        self.state = TensorDict(    
-            {name: t.index_copy(0, idx, fresh[name]) for name, t in self.state.items()},
-            batch_size=self.state.batch_size,
-        )
+        self.state = where_rows_td(mask, self._fresh_state(len(mask)), self.state)
 
     def get_state(self) -> TTT_MemoryState:
         return self.state
