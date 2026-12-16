@@ -4,6 +4,7 @@ The old trainer ran whole episode batches: every window in turn, one optimiser s
 in between, the new trainer's windows must add up to the same gradients. One factor differs: the old loss was the sum over
 steps / (the episode batch's unpadded steps), the new one is the sum over steps / (B x L) with L the window's length.
 """
+import dataclasses
 from pathlib import Path
 
 import pytest
@@ -11,6 +12,7 @@ import torch
 
 from configs import SyntheticGradientConfig
 from datahandling.WindowBatch import WindowBatch
+from experiments.probing import windows_of
 from tests.builders import CONTEXT_LEN, DTI, make_trainer
 from trainers.synthetic_gradients import SyntheticGradientExtension
 
@@ -32,17 +34,7 @@ def episode_batch() -> WindowBatch:
 
 def aligned_windows(window_len: int, mask: torch.Tensor) -> list[WindowBatch]:
     """The episodes cut into windows, every row at the same position. The last window is padded to full length."""
-    windows, lens = [], mask.sum(1)
-    for lo in range(0, T, window_len):
-        n = min(window_len, T - lo)
-
-        def cut(x):
-            return torch.cat([x[:, lo:lo + n], x.new_zeros(B, window_len - n, *x.shape[2:])], dim=1)
-
-        windows.append(WindowBatch(cut(STATES), cut(ACTIONS), cut(RETURNS),
-                                   (lo + torch.arange(window_len)).repeat(B, 1), cut(mask),
-                                   starts=torch.full((B,), lo == 0), ends=lens <= lo + window_len))
-    return windows
+    return windows_of(dataclasses.replace(episode_batch(), mask=mask), window_len)
 
 
 def assert_grads(module, expected, factor=1.0):

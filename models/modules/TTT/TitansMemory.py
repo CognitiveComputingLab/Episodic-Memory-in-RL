@@ -24,7 +24,7 @@ class TitansMemory(MemoryModule, Stateful[TitansMemoryState], SG_Trackable, Prob
         self.memory_state: Optional[TensorDict] = None
         self.momentum_state: Optional[TensorDict] = None
         self._param_names = [name for name, _ in memoryModule.named_parameters()]   # canonical order of the SG state
-        self._sg_context: list[Tensor] = []     # tokens written since the last detach or reset (for the SG predictor)
+        self._sg_context: list[Tensor] = []     # tokens written since the state was last detached, reset or set
 
         self.m_retain_proj: nn.Module = nn.Sequential(nn.Linear(e_dim, 1), nn.Sigmoid())   # memory retention gate
         self.s_retain_proj: nn.Module = nn.Sequential(nn.Linear(e_dim, 1), nn.Sigmoid())   # momentum retention gate
@@ -91,6 +91,7 @@ class TitansMemory(MemoryModule, Stateful[TitansMemoryState], SG_Trackable, Prob
 
     def set_state(self, state: TitansMemoryState):
         self.memory_state, self.momentum_state = state
+        self._sg_context = []       # whatever was written here did not produce this state
 
     def detach_state(self) -> None:
         if self.memory_state is not None:

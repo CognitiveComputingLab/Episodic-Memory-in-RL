@@ -26,5 +26,6 @@ class SG_Trackable(ABC):
         pass
 
     def sg_context(self) -> Optional[Tensor]:
-        """Detached tokens [b, T, d] written since the state was last detached or reset, oldest first (None if unknown)."""
+        """Detached tokens [b, T, d] written since the state was last detached, reset or
+        replaced, oldest first (None if there are none)."""
         return None

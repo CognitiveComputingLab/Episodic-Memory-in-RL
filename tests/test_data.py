@@ -45,6 +45,7 @@ def played_episodes(batches: list[WindowBatch], row: int) -> list[torch.Tensor]:
             assert current is None                                      # never restarted before its end
             current = []
         steps = batch.mask[row].bool()
+        assert steps.any() or (batch.starts[row] and batch.ends[row])   # an empty row is an empty episode
         assert (steps.int().diff() <= 0).all()                          # padding only at the end
         if steps.any():
             t = batch.timesteps[row]
