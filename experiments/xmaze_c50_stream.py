@@ -14,7 +14,8 @@ Arms:
     probe           memory- and context-conditioned probe predictor
     probe_bal       probe with balanced injection
     full            full-state predictor with centred input. The old arm also injected ghat orthogonally to the state, which
-                    stopped it diverging (log, 2026-12-10); that option is gone, so watch sg/cos_state and sg/state_in
+                    stopped it diverging (log, 2026-12-10). That option is gone, and full_bal diverged on seed 0 at batch
+                    880 (log, 2026-12-16): watch sg/target
     full_bal        full with balanced injection
     <arm>_m95       the same arm with the memory retention gate initialised near 0.95 through its bias
 

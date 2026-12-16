@@ -1528,6 +1528,30 @@ The default init has bias 0 and gives m ≈ 0.3 at the start. "Held" means the f
 - `predictor_steps` = 5 on `full_bal` and `probe_bal` (d1): does faster tracking reduce losses?
 - From a checkpoint just before an event: replay with ĝ vs with the true gradient on the write path (`sg_ground_truth`) to separate cause and effect.
 
+### 2026-12-16 — Training refactor: one window per batch, one update per window. Arms still to be run
+
+**Change.** The trainer now makes one update per batch, and a batch is one window from each row, with the rows spread evenly over the episode. Full BPTT is the same trainer on whole episodes. Synthetic gradients are tracked only at cuts, and several options were removed (list in Section 2.3). Contracts: [`training_contracts.md`](training_contracts.md). Old code: git tag `pre-training-refactor`.
+
+**Checks against the old trainer.**
+- `bptt` on c50 is bit-identical: 3 seeds, 60–120 batches, same losses and evaluation returns. Old `bptt` runs stay comparable.
+- Truncated gradients, with and without SG, add up to the old ones when the weights are frozen and the rows aligned (`tests/test_parity.py`).
+
+**Truncated runs are not comparable with earlier entries batch for batch.** On c50 with one chunk per window, an episode used to give one accumulated update and now gives 11. `batches`, `eval_every` and the EMA rates of `g_scale` and ρ all count windows now. Centred quantities are taken over about 6 rows per position, not 64 (`sg/rows_per_position`).
+
+**First runs, cut short.** 12 000 batches (about 1090 old batches' worth of data) were queued for 3 arms x 3 seeds, then cancelled to move them off the laptop. Three had ended. "Solved" = the mean train loss over 110 batches is below 0.006.
+
+| Arm | Seed | Result |
+|---|---|---|
+| `no_sg` | 0 | solved at 4978; final loss about 0 |
+| `no_sg` | 1 | not solved: on the ln 2 / 51 ≈ 0.0136 plateau from about batch 2500 to the end |
+| `full_bal` | 0 | **diverged at batch 880** (non-finite loss) |
+
+- **`full_bal` diverged without `inject_orthogonal`,** as it risked doing (9/10 of the plain full arm diverged on c50, 2026-12-10). One seed, and the trainer changed as well, so the cause is not established.
+- **`sg/cos_state` did not warn of it:** it stayed between about −0.05 and +0.03 after batch 200, against −0.1 to −0.2 in the 2026-12-10 failures. `sg/target` did: it rose from 0.1 to 1.5 over batches 200–725, then to 11 by batch 875.
+- No `probe_bal` run had finished.
+
+**To test (on the cluster, not the laptop).** See the first item of Section 5.
+
 ---
 
 ## 4. Lessons and design principles (for the write-up)
@@ -1564,6 +1588,13 @@ The default init has bias 0 and gives m ≈ 0.3 at the start. "Held" means the f
 
 ## 5. Open issues and future work
 
+- [ ] **Run the c50 arms on the streaming trainer (next; run on the cluster, not the laptop).** `experiments/xmaze_c50_stream.py`, 55 000 batches per truncated arm (5000 for `bptt`). Index = 12 x seed + arm, with arms `bptt` 0, `no_sg` 1, `probe` 2, `probe_bal` 3, `full` 4, `full_bal` 5, and 6–11 the same with `_m95`. `python dispatch_runs.py experiments.xmaze_c50_stream 36 --time <limit>` runs every arm on seeds 0–2.
+  - **Time limit:** on the laptop GPU, alone, a truncated arm ran at about 29 (`no_sg`), 13 (`full_bal`) and 6 (`probe_bal`) batches/s, i.e. about 0.5, 1.2 and 2.4 hours, before evaluations. `dispatch_runs.py` defaults to 30 minutes.
+  - Questions, in order:
+    1. **Does `full_bal` diverge on more seeds** (seed 0 did, at batch 880)? If so, is it the missing `inject_orthogonal` or the new trainer? Putting the projection back separates them. Watch `sg/target`.
+    2. Does `probe_bal` stay stable, and does it beat `no_sg`?
+    3. How noisy is balanced injection with 6 rows per position? Compare batch sizes 66 and 132.
+    4. Do lr 1e-4 and the EMA rates still suit 11 times as many updates per episode?
 - [ ] **Scalability of the predictor (main open problem).** **Plan: [`sg_scalable_predictor_plan.md`](sg_scalable_predictor_plan.md)** (probe-structured SG; see the 2026-12-04 design entry). The predictor takes the *entire* flattened memory state (2P = 16.7k) as input and outputs 2P, so its parameters grow as O(P × hidden). This won't scale to larger memories. Original ideas:
   - exploit the structure of MLP gradients (outer products: predict low-rank factors);
   - predict gradients with respect to a smaller interface (reads, keys or values) instead of the full state;
