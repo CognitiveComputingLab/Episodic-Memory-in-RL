@@ -13,6 +13,10 @@ must start from and preserve those edits. The named worktree changes include
 `experiments/tmaze.py`, `models/TBD/TBD_Block.py`, `train.py`,
 `trainers/BaseTrainer.py`, `reproducibility.py`, `pyproject.toml`, and `uv.lock`.
 
+> **Update, 2026-12-16.** The training refactor replaced the trainer, state, data and synthetic-gradient sections of this
+> document (1.3 to 1.6, 2, 3 and 4.3) with [`docs/training_contracts.md`](docs/training_contracts.md), which is authoritative.
+> What remains here covers entry points, configuration, batch dispatch and general cleanup.
+
 ## 1. Current behavior
 
 ### 1.1 Experiment entry points
@@ -45,223 +49,12 @@ Dataclasses in `configs/` and model-specific config modules are used as factorie
 - `DTi/layouts.py` selects ordinary Transformer blocks or Titans-style memory blocks.
 - `train.py` seeds work, constructs the model, optionally compiles it, and starts the
   trainer.
-- `BaseTrainer.train()` owns the data loader, evaluation environment, optimizer,
-  checkpointing, WandB setup, and batch loop.
+- `Trainer.train()` owns the run: data, evaluation environment, WandB, checkpoints and the batch loop.
+  `Trainer.train_step()` owns one update.
 
-This split is useful, but construction and execution responsibilities are currently
-mixed. Trainer subclasses contain only `iter()` implementations, while base trainer
-code owns most of the training lifecycle.
+### 1.3 Training, state and synthetic gradients
 
-### 1.3 Training
-
-There are two trainer modes:
-
-- `SubsequenceTrainer`: resets state once, consumes one full batch, performs one
-  forward pass and one loss/backward/step.
-- `EpisodeTrainer`: resets state once, processes an episode in `context_len` chunks,
-  optionally detaching state every `detach_every` chunks, concatenates action
-  predictions, and performs one loss/backward/step.
-
-Both use `AdamW` over `model.parameters()`, gradient clipping, and one-step updates.
-
-The episode trainer currently snapshots state for evaluation by
-`model.get_states()` and restores it with `model.set_states()`. It does not reset
-evaluation memory, and the cacheful/sampling state is also part of the ambient model
-state.
-
-### 1.4 Stateful model state
-
-`Stateful` defines reset, partial reset, get, set, and detach operations.
-`BaseModel` discovers implementations through the module tree and exposes aggregate
-operations.
-
-Fast-memory implementations own mutable tensors:
-
-- `TTT_Memory`: per-batch memory TensorDict.
-- `TitansMemory`: per-batch memory and momentum TensorDicts.
-- `FwPKM_Memory`: per-batch key and value tensors.
-- Their states are reset at batch start, detached between episode chunks, restored
-  around evaluation, and copied into state snapshots.
-
-Titans writes use the read-first/write-after sequence and a meta-gradient update to
-train the fast weights at test-time. Memory modules are therefore not ordinary stateless PyTorch
-parameters: they combine static learned parameters with mutable runtime fast states.
-
-### 1.5 Cacheful inference state
-
-`Cacheful` modules maintain an attention/write cache for chunked inference.
-`BaseModel` discovers and resets/wipes/enables these caches through the module tree.
-
-The chunked sampler enables caches, executes one token or chunk at a time, performs a
-cache reset at chunk boundaries, and restores the model to training mode after
-sampling. The sliding-window sampler resets caches for every step and does not use
-chunk persistence.
-
-Cache state is separate from `Stateful` fast-memory state, but both are traversal-
-discovered state and are currently implicit in `model.train()`/`model.eval()` behavior.
-
-### 1.6 Current Titans and synthetic-gradient placeholder
-
-`SG_Block.py` mirrors `MAL_Block.py` and contains an unused `grads_pred` network:
-
-- Input size is the total parameter count of `mem`.
-- Output size is the same parameter count.
-- It is not called or used in a loss.
-- It is not registered in a layout.
-- No synthetic-gradient target or gradient path exists yet.
-
-This is a placeholder for future synthetic-gradient work, not a functioning feature.
-
-## 2. Dependency injection versus state ownership
-
-### Decision
-
-Use a **hybrid contract**:
-
-1. Inject static dependencies.
-2. Let memory modules own fast-weight **data**, but expose that state explicitly.
-3. Make a run/training episode hold an explicit runtime-state object.
-4. Do not let the trainer mutate arbitrary module state through module-tree discovery.
-
-Static dependencies should be injected as factories or interfaces:
-
-- memory implementation and memory dimensions,
-- memory learning/update policy,
-- loss and target construction,
-- optimizer,
-- gradient-clipping policy,
-- sampler,
-- checkpoint/store,
-- metrics/logger,
-- synthetic-gradient predictor.
-
-Fast weights and momentum are better owned by the memory module. They are the natural
-implementation state of the memory algorithm, and centralizing all TensorDict internals
-in a generic trainer would leak algorithm details. However, they must be represented
-through a serializable, explicit runtime-state API rather than hidden attributes.
-
-The generic model may compose modules and coordinate state, but it should not discover
-statefulness solely through `isinstance(module, Stateful)`. A module should advertise
-its runtime state; a model/run context should request, clone, replace, and detach it.
-
-Recommended conceptual types:
-
-- `StaticConfig`: dataclasses and immutable construction settings.
-- `RuntimeState`: per-stream memory, momentum, cache, and step counters.
-- `ForwardContext`: immutable request metadata such as stream index, device, batch,
-  training mode, chunk boundary, and whether to retain/return state.
-- `TrainingBatch`: model inputs, targets, masks, sequence lengths, and optional
-  gradient targets.
-
-For current code, preserve `Stateful` and `Cacheful` compatibility during migration,
-but add deprecation-targeted aggregate methods only after call sites use an explicit
-runtime-state context.
-
-## 3. Synthetic-gradient contract
-
-Synthetic-gradient support is an optional `TrainingExtension`, not a dependency of
-`TrainConfig`, `BaseTrainer`, or `OptimizationPolicy`. The base pipeline owns only
-primary-task forward/loss/backward/step behavior. A synthetic-gradient extension
-attaches explicitly to a trainer, receives before/after-batch hooks, and owns its
-predictor state and checkpoint state. Synthetic-gradient implementations must not
-require `OptimizationPolicy` to recognize a `"synthetic"` loss key.
-
-Synthetic gradients are a future opt-in training objective. They predict gradients
-that would be produced beyond a stopped or truncated BPTT boundary.
-
-The implementation must support TD(0)-style bootstrapping:
-
-`predicted_gradient_t = predictor(..., true_or_bootstrapped_gradient_t+1)`
-
-The exact synthetic-gradient target depends on the future computation graph, but the
-system must not hard-code the target into a trainer or block.
-
-### 3.1 Required modular capabilities
-
-A training setup for synthetic gradients must provide:
-
-1. A forward execution API that can return both model outputs and per-step state.
-2. A graph boundary API that can stop, detach, checkpoint, or resume gradient flow.
-3. At least two unrolled forward steps for a write operation:
-   - Step 1 writes or updates fast weights.
-   - Step 2 reads or otherwise exposes the effect of that write to produce the
-     objective-dependent gradient signal.
-4. A target adapter that records or predicts actual/bootstrapped gradients outside
-   the allowed BPTT cutoff.
-5. Separate optimizer or parameter groups for:
-   - base model parameters,
-   - fast-memory update parameters,
-   - synthetic-gradient predictor parameters.
-6. A loss decomposition that keeps the primary task loss and synthetic-gradient loss
-   independently measurable.
-
-No synthetic-gradient implementation may rely on mutating `mem.parameters()` or
-flattening fast weights in a block constructor. A predictor should receive an explicit
-gradient/state tensor descriptor and expose a shape contract.
-
-### 3.2 State and BPTT boundaries
-
-The unrolled sequence must distinguish:
-
-- in-graph state (gradients may flow),
-- retained state (gradients stop after this checkpoint),
-- bootstrapped state (future gradient is supplied by the predictor),
-- cache state (sampling acceleration only and never a training parameter update).
-
-Episode chunking should be implemented as a sequence of explicit `StepSpec` values
-rather than as hard-coded `for i in range(...)` loops.
-
-Minimum `StepSpec` fields:
-
-- input slice,
-- state snapshot to restore,
-- whether to detach state before forward,
-- whether to return activations/gradients,
-- whether state may be modified,
-- optional synthetic target/horizon.
-
-### 3.3 Predictor contract
-
-The predictor is expected to support the following conceptual interface:
-
-```python
-forward(context: Tensor, state_descriptor: Tensor) -> Tensor
-loss(predicted: Tensor, target: Tensor) -> Tensor
-```
-
-The predictor must not infer a whole memory module's parameter shape from
-`sum(p.numel() ...)` inside a block constructor. It must receive and validate an
-explicit `GradientTensorSpec` or state-flat/structured format.
-
-For Titans, the predictor input may be a structured representation of:
-
-- base read/write inputs,
-- memory parameters,
-- momentum,
-- target horizon,
-- the next write/read context,
-
-but no implementation may assume the memory state is a single fixed flat vector.
-The predictor output shape must be separately declared and checked against target
-gradient shapes.
-
-### 3.4 Synthetic-gradient update sequence
-
-The baseline sequence is:
-
-1. Reset/restore runtime state.
-2. Run at least two steps at a BPTT boundary.
-3. Compute the visible objective gradient for the first retained window.
-4. Run or predict the gradient beyond the cutoff.
-5. Compute the synthetic predictor loss:
-   - target is an actual or detached future gradient, or
-   - target is the predictor's TD bootstrapped estimate.
-6. Backpropagate to each distinct parameter set according to the configured objective.
-7. Clip and update the relevant optimizer(s).
-8. Record primary loss, predictor loss, finite checks, and horizon coverage.
-
-An implementation must expose a switch to disable synthetic gradients and reproduce
-the current behavior exactly enough for baseline comparisons.
+See [`docs/training_contracts.md`](docs/training_contracts.md).
 
 ## 4. Batch and supercomputer contract
 
@@ -310,28 +103,15 @@ reproducibility must use the same seed policy.
 
 ### 4.3 Checkpoints
 
-A checkpoint must include:
-
-- model state,
-- every optimizer state,
-- batch number,
-- run/experiment seed,
-- experiment/module configuration,
-- WandB run id,
-- runtime-state format version,
-- optional synthetic-gradient predictor state.
-
-Resume must reject incompatible config/state formats with a descriptive error rather
-than silently restoring mismatched shapes.
+See [`docs/training_contracts.md`](docs/training_contracts.md), Section 5.
 
 ## 5. Coding smells and cleanup priorities
 
 ### P0: correctness and reproducibility
 
 1. Fix `dispatch_runs.py` importing a nonexistent `run_experiment` function.
-2. Correct `envionment` to `environment` in `RunConfig` and `train.py`.
-3. Do not call the module-traversal state APIs for state that should belong to a
-   newly explicit runtime context; preserve compatibility while migrating.
+2. ~~Correct `envionment` to `environment` in `RunConfig` and `train.py`.~~ Done.
+3. ~~Make runtime state explicit.~~ Done differently: modules own their state, behind the `Stateful` contract.
 4. Replace ambiguous bare asserts as runtime validation in public APIs where invalid
    state is possible. Assertions should not be the only cache/state initialization
    contract.
@@ -346,19 +126,9 @@ than silently restoring mismatched shapes.
 
 ### P1: design and separation
 
-1. Split `BaseTrainer.train()` lifecycle setup from the batch/optimization algorithm.
-   A trainer should compose data, state, forward, loss, optimizer, logging, and
-   checkpoint strategies rather than perform all setup inline.
-2. Introduce a small training-loop protocol:
-   - `make_runtime_state`
-   - `next_batch`
-   - `forward`
-   - `loss`
-   - `backward_and_step`
-   - `checkpoint/restore`
-   - `evaluate`
-3. Separate primary task objective, synthetic-gradient objective, and BPTT boundary
-   policy.
+1. ~~Split the training lifecycle from the batch algorithm.~~ Done: `Trainer.train` and `Trainer.train_step`.
+2. ~~Introduce a small training-loop protocol.~~ Done: `WindowBatch` and `TrainingExtension`.
+3. ~~Separate the primary objective, the synthetic-gradient objective and the BPTT boundary policy.~~ Done.
 4. Replace layout `inspect.signature` reflection with explicit layout dataclasses or
    typed layout registration. The current signature matching is convenient but fragile
    and produces opaque missing-field errors.
@@ -373,22 +143,14 @@ than silently restoring mismatched shapes.
 
 ### P1: state and cache correctness
 
-1. Define whether `reset_states(batch_size)` occurs before or after the dataloader
-   batch is moved to device.
-2. Define cache behavior for ragged/partial chunks.
-3. Verify state keys and cache shapes in `set_states()` and runtime restoration.
-4. Evaluate whether cache state should be restored/snapshotted around evaluation.
-5. Ensure sampling always unwinds cache state even on exceptions or `break` paths.
-   Prefer context-managed sampling state.
-6. Treat cache state and fast-memory state as separate runtime concerns; do not infer
-   either from `training`/`eval` alone.
+Done. See [`docs/training_contracts.md`](docs/training_contracts.md), Section 2.
 
 ### P2: API and maintainability
 
 1. Add module and public API docstrings for training contracts.
 2. Avoid comments that describe uncertainty as implementation decisions, including
    "worth further investigation" or "I am not sure" in block constructors.
-3. Replace duplicate `MAL_Block` and `SG_Block` structure with shared read/write/cache
+3. ~~`SG_Block`~~ is gone. Replace duplicate `MAL_Block` and `TBD_Block` structure with shared read/write/cache
    machinery and an optional objective/predictor component.
 4. Remove unused imports and variables as cleanup proceeds.
 5. Pin and document the package-manager workflow used to create `uv.lock`.
@@ -414,6 +176,8 @@ Cleanup is complete when:
 - No production behavior depends on module traversal alone for required state.
 
 ## 7. Recommended implementation order
+
+Steps 1 to 7 are done. Step 8 was dropped: the traversal-based state API stays.
 
 1. Add tests and repair the batch entry point and configuration typo.
 2. Extract immutable forward/training batch data and explicit runtime-state context.

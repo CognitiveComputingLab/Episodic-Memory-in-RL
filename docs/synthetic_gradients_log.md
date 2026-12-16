@@ -22,47 +22,47 @@ Research question: can SGs on a fast-weight / test-time-training memory replace 
 
 ## 2. Current design (living section — keep up to date)
 
-*Last updated: 2026-12-04, after the probe-predictor implementation (uncommitted at time of writing; base `2c05b0c`).*
+*Last updated: 2026-12-16, after the training refactor (one window per batch). Entries before that date describe the old trainer: their code is on git tag `pre-training-refactor`. The contracts between trainer, data and model are in [`training_contracts.md`](training_contracts.md).*
 
 ### 2.1 Task and model
 
 | Item | Value | Where |
 |---|---|---|
 | Env | XMaze / T-maze, corridor 11–12, 1–2 instructions of 2 possible, `onehot_repeat` encoding | `experiments/tmaze.py` |
-| Episode length | 12 timesteps (all episodes; 3 tokens each: R, s, a) | `EpisodeDataset` |
+| Episode length | 12 timesteps (all episodes; 3 tokens each: R, s, a). The harder testbed, `experiments/xmaze_c50_stream.py`, has 51 | `EpisodeDataset` |
 | Model | DTi, 3 layers, `embed_dim=32`, 1 head, `context_len=5` timesteps (15 tokens), `titan_layers=[1]`, 1 persistent token | `DTi_Config`, layout `sg_blocks` |
 | Memory block | `MAL_Block`: read (before attention) → attention → write (after attention, once per chunk) | `models/DTi/MAL_Block.py` |
 | Memory | `TitansMemory` wrapping a 2-layer MLP 32→128→32 (GELU); P = 8352 params | `models/modules/TTT/TitansMemory.py`, `MemoryFactory.titans_mlp` |
-| Outer optimiser | AdamW, lr 1e-4, grad clip 1, batch 64, 3000 batches | `EpisodeTrainConfig` |
+| Outer optimiser | AdamW, lr 1e-4, grad clip 1, batch 64, 6000 batches (one window per row each) | `TrainConfig` |
 | Run | `uv run run_experiment.py experiments.tmaze --index <seed>` | |
 
 ### 2.2 Where the cut is
 
 - The 12-step episode is split into chunks of `context_len=5` timesteps: [0–4], [5–9], [10–11].
-- `detach_every=2` groups the chunks into **windows**: W0 = chunks 0–1, W1 = chunk 2. There is **one cut**, between timesteps 9 and 10.
-- `EpisodeTrainer.iter`: `reset_states` → for each window, forward its chunks → loss → backward → `detach_states()` **at the end of the window**.
-- The detach sits at the end of the window, not the start, so the reset state of window 0 stays attached to the memory MLP's parameters. That makes **W_0, the initial memory state, learnable**; it is the `memoryModule` parameters.
+- `EpisodeStreamConfig(window_chunks=2)` cuts it into **windows** of 2 chunks: W0 = chunks 0–1, W1 = chunk 2. There is **one cut**, between timesteps 9 and 10.
+- **Each batch holds one window per row and makes one update.** The rows are spread evenly over the episode, and each carries its memory to the next batch. So one batch trains W0 for some rows and W1 for others.
+- `Trainer.train_step`: reset the rows that start an episode → forward the window → loss → backward → optimiser step → `detach_states()`.
+- The detach comes after the step and the reset after the detach, so a freshly reset state stays attached to the memory MLP's parameters. That makes **W_0, the initial memory state, learnable**; it is the `memoryModule` parameters.
 - The junction decision is in W1 and the cue is in W0. The only gradient path from the decision to the cue is the SG at the end of W0.
 - A training loss plateau of about ln 2 / 12 ≈ 0.058 means a coin-flip at the junction. The "breakthrough" is when the loss drops below this.
 - **However, this config does not need the SG** (2026-12-04 Phase 1 entry). With `injection_scale=0`, 10/10 seeds still break through. The untrained-for-the-cue writes in W0 keep enough of the cue for W1 to learn to decode it. Credit across the cut is never required, so solve rate and breakthrough here say nothing about SG quality.
 
 ### 2.3 Synthetic-gradient mechanism
 
-*Updated 2026-12-08 (read refactor, per-position target scale, context-conditioned probes).*
+*Updated 2026-12-16 (one pending cut per memory; only states that crossed a cut are tracked).*
 
-The manager and extension are in `trainers/EpisodeTrainer/SyntheticGradientExtension.py`, and the predictors are in `SyntheticGradientPredictors.py`. The tracked module implements `SG_Trackable` (`sg_track=True` via `titans_mlp(..., sg_track=True)`). The probe predictor also needs it to be a `MemoryModule` and a `ProbeableMemory`.
+The code is in `trainers/synthetic_gradients/`: `SyntheticGradientExtension` (the hooks and the predictors' optimiser), `CutManager` (one per tracked memory: injection, targets, `g_scale`, ρ, metrics) and `Predictors`. The tracked module implements `SG_Trackable` (`sg_track=True` via `titans_mlp(..., sg_track=True)`). The probe predictor also needs it to be a `MemoryModule` and a `ProbeableMemory`.
 
 - **State:** a dict of named `[b, …]` tensors (`SG_Trackable.sg_state()`). For Titans it is `memory.<param>` (the weights) and `momentum.<param>`; 2P = 16 704 values per sample. `sg_shapes()` gives the per-sample shapes.
-- **Configuration:** `EpisodeTrainConfig.synthetic_grads: Optional[SyntheticGradientConfig]`, where None means off.
+- **Configuration:** `TrainConfig.synthetic_grads: Optional[SyntheticGradientConfig]`, where None means off.
   - `predictor` is `"full"` or `"probe"`.
-  - The probe predictor only: `n_probes` (16), `probe_d_model`, `probe_layers`, `probe_context` (cross-attention to the context) and `probe_out_norm` (read with the output norm, default True).
-  - `predictor_lr` (1e-3) is the step size of the predictor's optimiser.
-  - `injection_scale` (1.0) multiplies the surrogate in the *model's* loss. **It is also the bootstrapping discount:** each window's targets contain the next boundary's injected ĝ, so credit k cuts ahead is weighted by `injection_scale`^k. The separate, never-wired `bootstrapping_discount` field was removed.
-  - Injection options (2026-12-09), all off by default:
-    - `injection_warmup` and `injection_ramp`: injection is 0 for the warm-up, then ramps linearly to `injection_scale`, logged as `sg/injection_scale`.
-    - `inject_centred`: inject ĝ minus its batch mean.
-    - `gate_grads` ("pass", "log" or "block"): log, and with "block" remove, the surrogate's gradient on the write gates. The gates are `SG_Trackable.sg_gate_parameters()` plus the host block's `lr_proj`, found by `write_gate_parameters()`.
-- **Predictor contract (`SG_Predictor`):** `forward(state, context, context_mask)` → ĝ per state tensor, soft-clamped by `5 * tanh(· / 5)`, in `g_scale` units. No predictor normalises the state per sample; see the 2026-12-02 entry for why.
+  - The probe predictor only: `n_probes` (16), `probe_d_model`, `probe_layers`, `probe_context` (cross-attention to the context), `probe_memory_conditioning` and `probe_out_norm` (read with the output norm, default True).
+  - The full predictor only: `full_centre_input`.
+  - `predictor_lr` (1e-3) and `predictor_steps` (1): the predictor's optimiser.
+  - `injection_scale` (1.0) multiplies the surrogate in the *model's* loss. **It is also the bootstrapping discount:** credit k cuts ahead is weighted by `injection_scale`^k.
+  - `inject_balanced`: scale the shared part of ĝ by ρ (2026-12-10).
+  - **Removed on 2026-12-16:** `train_rows` (now always cut rows only), `inject_centred`, `inject_orthogonal`, `injection_warmup`, `injection_ramp`, `bootstrap_discount`, `gate_grads` and `output_clamp`.
+- **Predictor contract (`SG_Predictor`):** `forward(state, context)` → ĝ per state tensor, bounded at about 5, in `g_scale` units. The probe predictor bounds each sample's RMS (the old `output_clamp="norm"`), the full predictor each element (`"element"`): the better choice for each on c50 d1 (2026-12-15). No predictor normalises the state per sample; see the 2026-12-02 entry for why.
 - **`FullStatePredictor` (`"full"`):** flattens the state and applies an MLP 2P → 32 → GELU → 2P. The last layer is zero-initialised, so ĝ = 0 at the start. About 1.09M parameters. It ignores the context.
 - **`ProbePredictor` (`"probe"`):** ĝ = ∇_h Σ_i ⟨M_h(p_i), u_i⟩. See [`sg_scalable_predictor_plan.md`](sg_scalable_predictor_plan.md).
   - **Probe tokens:** z_i are learnt. With `probe_context`, they pass through a pre-norm decoder layer: self-attention, then cross-attention to the context tokens plus a learnt null token (W_0 has no context), then an FFN.
@@ -72,18 +72,14 @@ The manager and extension are in `trainers/EpisodeTrainer/SyntheticGradientExten
   - **The grad operation:** `probe_gradients`. It runs `torch.func.vjp` of the read with respect to the memory weights, then applies the pullback to u and to u_mom, all under `vmap`. Both use the memory-state Jacobian.
   - Its parameter count doesn't depend on P: about 16k for d = 32 without context, against 1.09M for full; about 27k for d = 128, against 17.1M.
   - Per training step it is slower at this size (about 190 GPU kernels against 23). At larger sizes both predictors cost O(rows × P), because ĝ and its loss are P-sized; see the 2026-12-08 entry.
-- **Using the SG:** at the end of every non-final window, the loss gets an added surrogate `injection_scale * g_scale[pos] * <h, ĝ(h.detach(), ctx)>`. Here h is the boundary state, which starts chunk `pos`, and ctx is the tokens written by the last chunk. Backprop of this injects ĝ as dL_future/dh.
-- **Targets and context:** at the start of every chunk, `track_state()` records:
-  - the state, via `get_trackable()`, so that each tensor's `.grad` is its target after backward. Attached states (W_0, mid-window) are first rebound to identity nodes (`view_as`), so the target is the **partial** derivative with respect to that part of the state, the same as a boundary leaf gets. Without this, the momentum's `.grad` also collected the path through the memory computed from it (2026-12-08 ground-truth entry);
-  - its chunk position;
-  - a boundary flag: no `grad_fn` means the state crossed a cut;
-  - its context: the tokens that produced it. `TitansMemory.write` stashes its `x` when `sg_track` is set and in training mode. `take_sg_context()` hands the tokens over and clears the stash, and `future_loss` reads the same tokens with `peek_sg_context()`.
+- **Using the SG:** for every row whose episode goes on after the window, the loss gets an added surrogate `injection_scale * g_scale[pos] * <h, ĝ(h.detach(), ctx)>`. Here h is the state leaving the window, which starts chunk `pos` of that row's episode, and ctx is the tokens written by the last chunk. Backprop of this injects ĝ as dL_future/dh.
+- **Targets and context:** the state leaving a window is detached and enters the next one, one batch later, as a leaf. Its `.grad` after that batch's backward is the target. The predictor is trained on the very inputs it injected from: the manager keeps them as the pending `Cut`, with each row's position and whether it crossed the cut.
 - **Target scaling: per chunk position.** `g_scale` is a vector over chunk positions, with `ceil(max_ep_len / context_len) + 1` entries. Gradients near the decision are orders of magnitude larger than far from it, so a single scale put the important boundary targets far outside the ±5 clamp (2026-12-08 entry).
-  - Each position's EMA (decay 0.99, spike cap `min(rms, 2*g_scale)`) steps **once per batch**, in `end_batch`. It used to step once per window, which let it grow about 6% per batch with 6 windows.
+  - Each position's EMA (decay 0.99, spike cap `min(rms, 2*g_scale)`) steps **once per batch**. A batch is now one window per row, so per episode played it steps several times more often than before 2026-12-16.
   - A position is initialised from its first targets. Everything avoids GPU syncs.
 - **Loss:** **MSE** over all state elements, not Huber. The SG must estimate the *conditional mean* gradient, and Huber pulls towards the median.
-- **Optimiser:** a separate AdamW over the predictor parameters only: default lr 1e-3, betas (0.9, 0.99), weight decay 0, `fused=True`, grad clip 1.0. It's zeroed in `before_batch`, gradients accumulate over windows, and it steps once per batch in `after_batch`.
-- **Checkpointing:** predictor weights, `g_scale` (now a vector) and the optimiser state are saved in the extension state.
+- **Optimiser:** a separate AdamW over the predictor parameters only: default lr 1e-3, betas (0.9, 0.99), weight decay 0, `fused=True`, grad clip 1.0. It takes `predictor_steps` steps per batch, after the model's backward and before the model's own step.
+- **Checkpointing:** predictor weights, `g_scale`, ρ and the optimiser state are saved in the extension state. The pending cut is not: a resumed run starts fresh episodes.
 
 ### 2.4 Memory module (stability-critical parts)
 
@@ -1606,7 +1602,7 @@ The default init has bias 0 and gives m ≈ 0.3 at the start. "Held" means the f
     - or compute the trunk and heads inside the per-sample `vmap`, between `vjp` and the pullback.
   - Not worth it now (16 probes, small MLP memory; the saving is roughly 10–25% of the predictor's own time). With thousands of probes on a larger memory it could matter. Profile first, and keep `test_probe_gradients_match_autograd_for_mlp_memory` as the check.
 - [ ] **A harder testbed under the m = 0.95 init (next).** On c50, `no_sg_m95` solves 10/10, so SG now only adds speed (about 1.9×). Candidates: corridor 100, `detach_every=1`, or distractor observations. Also decide whether m = 0.95 becomes the default init for all arms, and rerun `bptt` with it.
-- [ ] **Mask finished episodes in the SG path** (2026-12-14). Rows whose episode has ended are still injected, enter the batch mean and train the predictor on zero targets. Needed before any variable-length dataset.
+- [x] **Mask finished episodes in the SG path** (2026-12-14). *Done 2026-12-16:* rows that don't cross a cut count for nothing: injection, batch means, training, `g_scale`, ρ and metrics. Original note: Rows whose episode has ended are still injected, enter the batch mean and train the predictor on zero targets. Needed before any variable-length dataset.
 - [ ] **Test whether ḡ ≈ T̄ in direction**, which balanced injection assumes (2026-12-14). Add an oracle metric cos(mean H, mean G) per position; the oracle stores the cue-difference cosine, not this one. If it fails, generalise: ρ_mean = ⟨ḡ, T̄⟩ / ‖T̄‖², and scale the mean by ρ / ρ_mean.
 - [ ] **Is balancing still needed late in training?** ρ plateaus at about 0.55–0.75 (2026-12-14). Run balanced injection, then switch to plain (ρ := 1) once the run has solved or from batch 2000, and see whether runs still hold. Also measure ρ against the true gradient in the oracle, not only against the bootstrapped targets.
 - [x] **Why ρ (≈ R²) plateaus below 1** (2026-12-14). *Answered the same day: the elementwise output clamp plus slow tracking of moving targets, not representation (see the last 2026-12-14 entry).* Tests:
@@ -1632,8 +1628,8 @@ The default init has bias 0 and gives m ≈ 0.3 at the start. "Held" means the f
 
 | Metric | Meaning |
 |---|---|
-| `sg/loss` | MSE of the predictor on targets / `g_scale`, over all tracked rows. Before 2026-12-04 it was the **sum** of per-window MSEs |
-| `sg/loss_boundary`, `sg/loss_inner` | the same, split into boundary states (crossed a cut, bootstrapped targets) and inner states (W_0 and mid-window) |
+| `sg/loss` | MSE of the predictor on targets / `g_scale`, over the rows that crossed a cut (since 2026-12-16 the only ones tracked: it replaces `sg/loss_boundary`). Before 2026-12-04 it was the **sum** of per-window MSEs |
+| `sg/rows_per_position` | how many rows share a chunk position, on average: the size of the groups behind every "centred" quantity, balanced injection and `full_centre_input` |
 | `sg/rel_sq_err/<tensor>` | ‖ĝ − g‖² / ‖g‖² for each state tensor (`memory.0.weight`, …, `momentum.2.bias`), about 1 − R². Unlike `sg/loss`, it is not affected by `g_scale` lagging the targets. 1 means ĝ explains nothing; above 1 is worse than predicting 0 |
 | `sg/target` | mean \|target / g_scale\|. Steady growth means the true gradients are outrunning the EMA, an early sign of gradient escalation |
 | `sg/hat` | mean \|ĝ\| in normalised units; it saturates near the tanh limit when things go wrong |
@@ -1647,13 +1643,15 @@ The default init has bias 0 and gives m ≈ 0.3 at the start. "Held" means the f
 | `sg/u_norm`, `sg/u_mom_norm` | probe predictor only: the mean ‖u_i‖ of the memory and momentum cotangents |
 
 **Committed diagnostic tools.**
+- `experiments/probing.py`: pause a run, play fixed held-out episodes with the current weights, and leave the run as it was. The next two use it.
 - `experiments/sg_ground_truth.py`: the oracle. True, local and SG gradients at each cut, per position and per cue.
-- `experiments/retention_trace.py`: per-write gates (m, s, lr) by chunk, per-token and per-cue snapshots, the cue's share of the memory (`sep`) and the write size (`new`). Per chunk, it also records cue storage at the cue key (`store_diff`, `store_own`, `store_err`) and retrieval at the model's queries (`read_diff`, and `read_sep`, the most useful one: its value at the junction state token). Works for any c50 arm including `no_sg`. `--heatmap --kind gates|recall` plots per-token gates or the cue recall measures.
+- `experiments/retention_trace.py`: per-write gates (m, s, lr) by chunk, per-token and per-cue snapshots, the cue's share of the memory (`sep`) and the write size (`new`). Per chunk, it also records cue storage at the cue key (`store_diff`, `store_own`, `store_err`) and retrieval at the model's queries (`read_diff`, and `read_sep`, the most useful one: its value at the junction state token). Works for any arm including `no_sg` and `bptt`. Since 2026-12-16 it has one row per pause (`--every`), not per training batch. `--heatmap --kind gates|recall` plots per-token gates or the cue recall measures.
 - `experiments/sg_write_trace.py`: a per-batch trace of write gates, inner ratio, state norms, injected vs task gradient per parameter group, and cos(ĝ, h). It replays a run deterministically. `--show` prints a saved trace.
 
 **Diagnostic techniques used.** Apart from the tools above, the harnesses were temporary scratch scripts; recreate them from these descriptions.
-- **Monkeypatched harness.** Wrap `wandb.init` so it reassigns `wandb.log` to a local collector, because `wandb.init` overwrites any earlier patch. Wrap `TitansMemory.write` to log gates, ‖k‖², the write lr, state/momentum norms and the inner after/before ratio. Override `EpisodeTrainConfig` to `do_wandb=False, checkpoint_path=None`.
-- **Exact gradient-path ablation.** In `modify_loss`, compute `autograd.grad(part, params, retain_graph=True)` for one loss component. Subtract it from `.grad` after backward. Gradients are linear, so this removes exactly that path.
+- **Adding a diagnostic to a run.** `train(config, on_trainer)` calls `on_trainer(trainer)` before training starts: append a `TrainingExtension`, or wrap a method. (Before 2026-12-16 this needed a patched `get_trainer`.)
+- **Monkeypatched harness.** Wrap `wandb.init` so it reassigns `wandb.log` to a local collector, because `wandb.init` overwrites any earlier patch. Wrap `TitansMemory.write` to log gates, ‖k‖², the write lr, state/momentum norms and the inner after/before ratio. Override `TrainConfig` to `do_wandb=False, checkpoint_path=None`.
+- **Exact gradient-path ablation.** In `auxiliary_loss`, compute `autograd.grad(part, params, retain_graph=True)` for one loss component. Subtract it from `.grad` after backward. Gradients are linear, so this removes exactly that path.
 - **Freezing a parameter set.** `requires_grad_(False)` before the optimiser is built.
 - **Reading offline wandb runs.** The `wandb` package here (0.31) has no Python reader. `.wandb` files use the LevelDB log format: a 7-byte file header, then 32 KiB blocks of records, each with a 7-byte header (crc32, len, type) and FULL/FIRST/MIDDLE/LAST chunking. Each record is a `wandb_internal_pb2.Record` protobuf, and history items hold JSON values.
 - **Avoid using the real run command for tests.** It logs online to wandb and overwrites `checkpoints/run_*`.

@@ -2,6 +2,8 @@
 
 *Status (2026-12-08): Phase 0 done (gate passed). Phase 1 was inconclusive on tmaze (the no-SG control also solves). Corridor 50 is now the testbed (`bptt` 8/8, `no_sg` 4/9). There, the probe predictor (with the output-norm read) is **stable** (no divergences, against 3/5 for full), but **no SG arm beats `no_sg`**. Context conditioning (Phase 2) and 4× capacity make no difference, and the predictors already fit the episode-specific part of their targets. The suspect is now the bootstrapped targets. Next: a ground-truth oracle against full-BPTT gradients. See the log's 2026-12-08 entries.*
 
+*The training code was refactored on 2026-12-16. File paths, hook names and config options below are those of git tag `pre-training-refactor`; the current design is in [`training_contracts.md`](training_contracts.md) and Section 2 of the log.*
+
 **Read first:** [`synthetic_gradients_log.md`](synthetic_gradients_log.md). Section 2 describes the current SG system; Sections 3–4 explain why it looks the way it does. This plan assumes that context. Record your progress as dated entries in Section 3 of that log, and update its Section 2 when the design changes.
 
 ---
