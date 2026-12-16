@@ -13,6 +13,8 @@ class DecisionTransformer(BaseModel, Cacheful):
     Decision Transformer - Lili Chen et al. (https://arxiv.org/abs/2106.01345) 
     """
 
+    tokens_per_step = 3     # return-to-go, state, action
+
     def __init__(
             self,
             context_len: int,

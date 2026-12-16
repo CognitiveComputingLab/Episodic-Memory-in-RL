@@ -3,59 +3,63 @@ import torch
 from torch.utils.data import IterableDataset
 
 from datahandling.sources.DataSource import DataSource
-from datahandling.utils import pad_along_axis
+from datahandling.utils import pad_along_axis, sampling_rng
+from datahandling.WindowBatch import WindowBatch
 
 class EpisodeDataset(IterableDataset):
     """
-    Samples full episodes from any EpisodeSource, weighted by episode length.
-    Yields (states, actions, returns, mask) as numpy arrays.
+    Samples full episodes from any DataSource, forever.
+    Yields (states, actions, returns) as numpy arrays.
 
     - states:  (T, obs_dim)  normalised
     - actions: (T, act_dim)
-    - returns: (T, 1)        returns-to-go
-    - mask:    (T,)          all ones (no padding at sample time; handled in collate)
+    - returns: (T,)          returns-to-go
+
+    length_weighted: sample an episode in proportion to its length, not uniformly. Use False when the episodes are cut
+    into windows: a long episode already gives more windows, so weighting it would count it twice.
     """
 
-    def __init__(self, source: DataSource, reward_scale: float = 1.0):
+    def __init__(self, source: DataSource, reward_scale: float = 1.0, length_weighted: bool = True, seed: int = 0):
         super().__init__()
         self.source = source
         self.reward_scale = reward_scale
+        self.seed = seed
 
         lens = source.episode_lens()
-        self.episode_indices = np.arange(len(source))
-        self.sample_prob = lens / lens.sum()
+        self.sample_prob = lens / lens.sum() if length_weighted else np.full(len(lens), 1 / len(lens))
 
     def _process(self, idx: int):
         ep = self.source.get_episode(idx)
 
-        obs = (ep.observations[:] - self.source.obs_mean()) / self.source.obs_std()   # z-normalisation
-        rtg = np.flip(np.cumsum(np.flip(ep.rewards))).copy() * self.reward_scale        # reward scaling
-        mask = np.ones(ep.actions.shape[0], dtype=np.float32)
-
-        return obs, ep.actions, rtg, mask
+        steps = ep.actions.shape[0]                                                            # obs may have one more
+        obs = (ep.observations[:steps] - self.source.obs_mean()) / self.source.obs_std()       # z-normalisation
+        rtg = np.flip(np.cumsum(np.flip(ep.rewards))).copy() * self.reward_scale                # reward scaling
+        return obs, ep.actions, rtg
 
     def __iter__(self):
-        seed = torch.initial_seed()
-        rng = np.random.default_rng(
-            seed=seed
-        )
+        rng = sampling_rng(self.seed)
+        episode_indices = np.arange(len(self.source))
         while True:
-            idx = int(rng.choice(self.episode_indices, p=self.sample_prob))
-            yield self._process(idx)
+            yield self._process(int(rng.choice(episode_indices, p=self.sample_prob)))
 
     @staticmethod
-    def collate(batch):
-        """Pads a batch of full episodes to the longest episode in the batch."""
-        states, actions, returns, masks = zip(*batch)
-        max_len = max(s.shape[0] for s in states)
+    def collate(batch) -> WindowBatch:
+        """One window per episode, holding all of it. Padded to the longest episode in the batch."""
+        states, actions, returns = zip(*batch)
+        lens = [a.shape[0] for a in actions]
+        max_len = max(lens)
 
-        def pad(x, pad_value=0.0):
-            return pad_along_axis(x, max_len, pad_value=pad_value)
+        def stack(arrays) -> torch.Tensor:
+            return torch.stack([torch.from_numpy(pad_along_axis(x, max_len)) for x in arrays])
 
-        states      = torch.stack([torch.from_numpy(pad(s)) for s in states])
-        actions     = torch.stack([torch.from_numpy(pad(a)) for a in actions])
-        returns     = torch.stack([torch.from_numpy(pad(r.reshape(-1, 1), pad_value=float(r[-1]))) for r in returns])
-        timesteps   = torch.arange(max_len, dtype=torch.long).unsqueeze(0).repeat(len(batch), 1)
-        masks       = torch.stack([torch.from_numpy(pad(m)) for m in masks])
-
-        return states, actions, returns, timesteps, masks
+        everywhere = torch.ones(len(batch), dtype=torch.bool)
+        return WindowBatch(
+            states=stack(states).float(),
+            actions=stack(actions),
+            returns=torch.stack([torch.from_numpy(pad_along_axis(r, max_len, pad_value=float(r[-1])))
+                                 for r in returns]).float().unsqueeze(-1),
+            timesteps=torch.arange(max_len, dtype=torch.long).repeat(len(batch), 1),
+            mask=(torch.arange(max_len) < torch.tensor(lens)[:, None]).float(),
+            starts=everywhere,
+            ends=everywhere,
+        )

@@ -3,13 +3,15 @@ import torch
 from torch.utils.data import IterableDataset
 
 from datahandling.sources.DataSource import DataSource
-from datahandling.utils import pad_along_axis
+from datahandling.utils import pad_along_axis, sampling_rng
+from datahandling.WindowBatch import WindowBatch
 
 
 class SubsequenceDataset(IterableDataset):
     """
     Samples fixed-length windows from any EpisodeSource, weighted by episode length.
-    Yields (states, actions, returns, timesteps, mask) as numpy arrays.
+    Yields (states, actions, returns, timesteps, mask) as numpy arrays. Windows start anywhere in an episode, so this is
+    for models without memory: each window is treated as an episode of its own.
 
     - states:    (seq_len, obs_dim)  normalised, padded
     - actions:   (seq_len, act_dim)  padded with zeros
@@ -18,11 +20,12 @@ class SubsequenceDataset(IterableDataset):
     - mask:      (seq_len,)          1 for real steps, 0 for padding
     """
 
-    def __init__(self, source: DataSource, seq_len: int = 20, reward_scale: float = 1.0):
+    def __init__(self, source: DataSource, seq_len: int = 20, reward_scale: float = 1.0, seed: int = 0):
         super().__init__()
         self.source = source
         self.seq_len = seq_len
         self.reward_scale = reward_scale
+        self.seed = seed
 
         lens = source.episode_lens()
         self.num_episodes = len(source)
@@ -54,8 +57,7 @@ class SubsequenceDataset(IterableDataset):
         return s_obs, s_actions, s_rtg, timesteps, mask
 
     def __iter__(self):
-        seed = torch.initial_seed()
-        rng = np.random.default_rng(seed=seed)
+        rng = sampling_rng(self.seed)
         while True:
             idx = int(rng.choice(self.num_episodes, p=self.sample_prob))
             ep_len = int(self.source.episode_lens()[idx])
@@ -63,12 +65,16 @@ class SubsequenceDataset(IterableDataset):
             yield self._process(idx, start)
 
     @staticmethod
-    def collate(batch):
-        """Stacks a batch of fixed-length sequence samples — no padding needed."""
-        states    = torch.tensor(np.stack([b[0] for b in batch]), dtype=torch.float32)
-        actions   = torch.tensor(np.stack([b[1] for b in batch]), dtype=torch.float32)
-        returns   = torch.tensor(np.stack([b[2] for b in batch]), dtype=torch.float32).unsqueeze(-1)
-        timesteps = torch.tensor(np.stack([b[3] for b in batch]), dtype=torch.long)
-        masks     = torch.tensor(np.stack([b[4] for b in batch]), dtype=torch.float32)
-
-        return states, actions, returns, timesteps, masks
+    def collate(batch) -> WindowBatch:
+        """Stacks fixed-length windows: no padding needed."""
+        states, actions, returns, timesteps, masks = (np.stack(x) for x in zip(*batch))
+        everywhere = torch.ones(len(batch), dtype=torch.bool)
+        return WindowBatch(
+            states=torch.from_numpy(states).float(),
+            actions=torch.from_numpy(actions),
+            returns=torch.from_numpy(returns).float().unsqueeze(-1),
+            timesteps=torch.from_numpy(timesteps),
+            mask=torch.from_numpy(masks),
+            starts=everywhere,
+            ends=everywhere,
+        )

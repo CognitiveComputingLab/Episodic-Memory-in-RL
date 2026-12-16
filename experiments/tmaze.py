@@ -1,9 +1,8 @@
-from configs import RunConfig, SyntheticGradientConfig
-from datahandling.datasets.configs import EpisodeDatasetConfig
+from configs import RunConfig, SyntheticGradientConfig, TrainConfig
+from datahandling.datasets.configs import EpisodeStreamConfig
 from environments.configs import XMazeConfig
 from models.DTi.Config import DTi_Config
 from models.TBD.Config import TBD_Config
-from trainers.EpisodeTrainer import EpisodeTrainConfig
 from train import train
 
 def make_config(id: int) -> RunConfig:
@@ -55,10 +54,9 @@ def make_config(id: int) -> RunConfig:
         instruction_every=1
     )
 
-    train_config = EpisodeTrainConfig(
-        detach_every=2,
+    train_config = TrainConfig(
         lr=1e-4,
-        batches=3000,
+        batches=6000,           # updates: an episode takes 2
         batch_size=64,
         seed=id,
         eval_seed=42,
@@ -77,8 +75,9 @@ def make_config(id: int) -> RunConfig:
         synthetic_grads=SyntheticGradientConfig(predictor="full")
     )
 
-    dataset_config = EpisodeDatasetConfig(
-        workers=4
+    dataset_config = EpisodeStreamConfig(
+        workers=1,
+        window_chunks=2         # 12 steps in chunks of 5: windows of steps 0-9 and 10-11, one cut
     )
 
     return RunConfig(model_config, env_config, dataset_config, train_config)

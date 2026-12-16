@@ -1,2 +1,3 @@
 from .EpisodeDatasetConfig import EpisodeDatasetConfig
+from .EpisodeStreamConfig import EpisodeStreamConfig
 from .SubsequenceDatasetConfig import SubsequenceDatasetConfig

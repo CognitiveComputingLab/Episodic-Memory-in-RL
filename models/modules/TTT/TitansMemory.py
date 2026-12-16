@@ -24,7 +24,7 @@ class TitansMemory(MemoryModule, Stateful[TitansMemoryState], SG_Trackable, Prob
         self.memory_state: Optional[TensorDict] = None
         self.momentum_state: Optional[TensorDict] = None
         self._param_names = [name for name, _ in memoryModule.named_parameters()]   # canonical order of the SG state
-        self._sg_context: list[Tensor] = []     # tokens written since the last chunk start (for the SG predictor)
+        self._sg_context: list[Tensor] = []     # tokens written since the last detach or reset (for the SG predictor)
 
         self.m_retain_proj: nn.Module = nn.Sequential(nn.Linear(e_dim, 1), nn.Sigmoid())   # memory retention gate
         self.s_retain_proj: nn.Module = nn.Sequential(nn.Linear(e_dim, 1), nn.Sigmoid())   # momentum retention gate
@@ -97,6 +97,7 @@ class TitansMemory(MemoryModule, Stateful[TitansMemoryState], SG_Trackable, Prob
             assert self.momentum_state is not None
             self.memory_state = self.memory_state.detach()
             self.momentum_state = self.momentum_state.detach()
+        self._sg_context = []
 
     # ---- SG_Trackable: the state is the memory weights plus the momentum, "memory.<param>" / "momentum.<param>"
 
@@ -110,36 +111,10 @@ class TitansMemory(MemoryModule, Stateful[TitansMemoryState], SG_Trackable, Prob
                 for part, td in (("memory", self.memory_state), ("momentum", self.momentum_state))
                 for name in self._param_names}
 
-    def get_trackable(self) -> dict[str, Tensor]:
-        # Rebind the carried state to fresh nodes, so each tensor's .grad is the gradient through its *later* uses only:
-        # the partial derivative w.r.t. that part of the state, as a boundary state (a fresh leaf) already gets.
-        # Without this, an attached momentum's .grad also collects the path through this chunk's memory, which was
-        # computed from it (memory = m_retain * memory + momentum): the memory gradient counted twice.
-        self.memory_state = self.memory_state.apply(self._trackable)
-        self.momentum_state = self.momentum_state.apply(self._trackable)
-        return self.sg_state()
-
-    @staticmethod
-    def _trackable(t: Tensor) -> Tensor:
-        if not t.requires_grad:
-            return t.requires_grad_()   # detached after the last chunk: a leaf
-        t = t.view_as(t)                # attached (W_0, mid-window): an identity node; gradients still flow upstream
-        t.retain_grad()
-        return t
-
-    def sg_gate_parameters(self) -> list[nn.Parameter]:
-        return [*self.m_retain_proj.parameters(), *self.s_retain_proj.parameters()]
-
-    def peek_sg_context(self) -> Optional[Tensor]:
+    def sg_context(self) -> Optional[Tensor]:
         return torch.cat(self._sg_context, dim=1) if self._sg_context else None
-
-    def take_sg_context(self) -> Optional[Tensor]:
-        context = self.peek_sg_context()
-        self._sg_context = []
-        return context
 
     # ---- ProbeableMemory
 
     def query_dim(self) -> int:
         return self.qk_norm.normalized_shape[0]
-    

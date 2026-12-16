@@ -13,6 +13,8 @@ class BaseModel(nn.Module, ABC):
     """forward(r, s, a, t) takes at most one chunk (context_len steps) and advances the carried state.
     Use unroll for anything longer."""
 
+    tokens_per_step: int = 1        # tokens each environment step becomes inside the model
+
     def __init__(self, context_len: int) -> None:
         super().__init__()
         self.context_len = context_len

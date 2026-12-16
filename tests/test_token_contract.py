@@ -13,7 +13,7 @@ STEPS = 2 * CONTEXT_LEN + 2     # two full chunks and a partial one
 
 
 class ScriptedEnv:
-    """Fixed observations and rewards, whatever the action; records the actions taken."""
+    """Fixed observations and rewards, whatever the action; records the actions taken since the last reset."""
 
     def __init__(self, steps: int) -> None:
         generator = torch.Generator().manual_seed(0)
@@ -22,6 +22,7 @@ class ScriptedEnv:
         self.steps, self.actions = steps, []
 
     def reset(self):
+        self.actions = []
         return self.obs[0].numpy(), {}
 
     def step(self, action):

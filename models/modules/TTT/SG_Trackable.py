@@ -21,22 +21,10 @@ class SG_Trackable(ABC):
 
     @abstractmethod
     def sg_state(self) -> dict[str, Tensor]:
-        """The current carried state, graph kept: what the synthetic gradient is injected into."""
+        """The carried state: the very tensors the module will use next, graph kept. After a detach they are leaves, so
+        with requires_grad_() their .grad becomes the gradient through everything the module does with them."""
         pass
 
-    @abstractmethod
-    def get_trackable(self) -> dict[str, Tensor]:
-        """Call at chunk start: the carried state, set up so each tensor's .grad is its SG target after backward."""
-        pass
-
-    def sg_gate_parameters(self) -> list[torch.nn.Parameter]:
-        """Parameters that scale every write alike (e.g. retention gates). Empty if there are none."""
-        return []
-
-    def peek_sg_context(self) -> Optional[Tensor]:
-        """Detached tokens [b, T, d] of the chunk whose writes produced the current state (None if unknown)."""
-        return None
-
-    def take_sg_context(self) -> Optional[Tensor]:
-        """peek_sg_context(), then forget it, so the next state is paired with the next chunk's tokens."""
+    def sg_context(self) -> Optional[Tensor]:
+        """Detached tokens [b, T, d] written since the state was last detached or reset, oldest first (None if unknown)."""
         return None

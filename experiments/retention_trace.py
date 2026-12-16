@@ -1,8 +1,9 @@
 """Per-chunk trace of the Titans memory's gates on c50: does the memory forget along the corridor?
 
-Replays a c50 arm exactly as experiments/xmaze_c50.py trains it (training is deterministic per seed), with wandb off.
-Any arm works, no_sg included. For every training write it records, by write index within the episode (chunk 0 holds
-the cue, the last chunk the junction):
+Trains an arm exactly as experiments/xmaze_c50_stream.py does (training is deterministic per seed), with wandb off. Any arm
+works, no_sg and bptt included. Every --every batches it pauses and plays a fixed batch of whole held-out episodes with the
+current weights. For every write it records, by write index within the episode (chunk 0 holds the cue, the last chunk the
+junction):
     m, s, lr        mean over rows of the memory retention, momentum retention and write step-size gates
                     (the module averages the per-token gate over the chunk; m and s here are that average)
     sep             distance between the two cues' memory states after the write, relative to the memory's RMS:
@@ -21,12 +22,13 @@ whose input differs most between the cues: the cue observation's state token); M
                     in rows. Does what the model actually reads carry the cue's value?
     read_sep        RMS(r_A - r_B) / RMS(r) of the out_norm-ed reads r, per token: how much of the read differs by cue,
                     in any direction
-Snapshots every --every batches hold the per-token gates split by cue and the per-token read_diff / read_sep (rows are
-grouped by their chunk-0 input: c50 has one episode per cue).
+The snapshots hold the per-token gates split by cue and the per-token read_diff / read_sep (rows are grouped by their
+chunk-0 input: c50 has one episode per cue). Traces saved before the training refactor have one row per training batch
+instead of one per pause: plot those from git tag pre-training-refactor.
 
     uv run python -m experiments.retention_trace --arm no_sg --seed 0
     uv run --with pandas python -m experiments.retention_trace --show results/retention_trace/no_sg_s0.json
-    uv run python -m experiments.retention_trace --heatmap results/retention_trace/*.json --at 4750
+    uv run python -m experiments.retention_trace --heatmap results/retention_trace/*.json --at 50000
     uv run python -m experiments.retention_trace --heatmap results/retention_trace/*.json --kind recall --out ...
 """
 import argparse
@@ -34,12 +36,14 @@ import dataclasses
 import json
 import os
 from collections import defaultdict
+from contextlib import contextmanager
 
 import torch
 import torch.nn.functional as F
 from torch.func import vmap
 
-import experiments.xmaze_c50 as c50
+import experiments.xmaze_c50_stream as c50
+from experiments.probing import PauseAt, held_out_episodes
 from models.modules.TTT.TitansMemory import TitansMemory
 from train import train
 
@@ -49,57 +53,51 @@ def flat(state) -> torch.Tensor:
 
 
 class RetentionTrace:
-    def __init__(self, trainer, out: str, every: int) -> None:
-        self.out, self.every = out, every
+    """Call it during a pause (PauseAt): plays the held-out episodes and adds one row."""
+
+    def __init__(self, trainer, out: str) -> None:
+        self.model, self.out = trainer.model, out
         self.rows: list[dict] = []
         self.snapshots: dict[int, dict] = {}
-        self.cur: dict[str, list] = defaultdict(list)
+        self.mem, = (m for m in self.model.modules() if isinstance(m, TitansMemory))
+        self.episodes, = held_out_episodes(trainer, 1)
+
+    def __call__(self, batch: int) -> None:
+        self.batch, self.cur = batch, defaultdict(list)
         self.write_index, self.cue = 0, None
         self.chunk, self.queries, self.cue_kv = 0, [], None     # read chunk index, its buffered queries, (keys, values)
-        mems = [m for m in trainer.model.modules() if isinstance(m, TitansMemory)]
-        assert len(mems) == 1, "one Titans layer expected"
-        self._wrap(trainer, mems[0])
+        e = self.episodes
+        with torch.no_grad(), self._traced(self.mem):
+            self.model.reset_states(len(e.starts))
+            pred = self.model.unroll(e.returns, e.states, e.actions, e.timesteps)   # the short last chunk is not written
+            self._flush_reads(self.mem)
+            loss = self.model.loss(e.actions, pred, e.mask).item()
+        self.rows.append({"batch": batch, "loss": loss, **self.cur})
+        self.save()
 
-    def _wrap(self, trainer, mem: TitansMemory) -> None:
-        reset, write, iterate, read = mem.reset_state, mem.write, trainer.iter, mem.forward
-
-        def reset_state(batch):
-            self._flush_reads(mem)      # the last chunk's reads, if an evaluation reset comes before traced_iter
-            self.write_index, self.cue = 0, None
-            self.chunk, self.queries, self.cue_kv = 0, [], None
-            return reset(batch)
+    @contextmanager
+    def _traced(self, mem: TitansMemory):
+        write, read = mem.write, mem.forward
 
         def traced_read(q):
-            if mem.training:
-                self.queries.append(q.detach())
+            self.queries.append(q)
             return read(q)
 
         def traced_write(x, k, v, lr):
-            if not mem.training:
-                return write(x, k, v, lr)
-            with torch.no_grad():
-                self._record(x, mem, lr)
-                if self.write_index == 0:
-                    self._set_cue(x, k, mem.v_norm(v))
-                self._flush_reads(mem)   # this chunk's reads saw the state before this write
-                before = flat(mem.memory_state) * mem.m_retain_proj(x).mean(dim=1)     # what the decay keeps
-            result = write(x, k, v, lr)
-            with torch.no_grad():
-                self._record_state(before, flat(mem.memory_state))
+            self._record(x, mem, lr)
+            if self.write_index == 0:
+                self._set_cue(x, k, mem.v_norm(v))
+            self._flush_reads(mem)       # this chunk's reads saw the state before this write
+            before = flat(mem.memory_state) * mem.m_retain_proj(x).mean(dim=1)     # what the decay keeps
+            write(x, k, v, lr)
+            self._record_state(before, flat(mem.memory_state))
             self.write_index += 1
-            return result
 
-        def traced_iter():
-            loss = iterate()
-            self._flush_reads(mem)      # the last chunk reads the final state and is not written
-            batch = len(self.rows)
-            self.rows.append({"batch": batch, "loss": loss, **{k: v for k, v in self.cur.items()}})
-            self.cur.clear()
-            if batch % 50 == 0:
-                self.save()
-            return loss
-
-        mem.reset_state, mem.write, trainer.iter, mem.forward = reset_state, traced_write, traced_iter, traced_read
+        mem.write, mem.forward = traced_write, traced_read
+        try:
+            yield
+        finally:
+            del mem.write, mem.forward      # back to the class's methods
 
     def _record(self, x, mem: TitansMemory, lr) -> None:
         m = mem.m_retain_proj(x).squeeze(-1)        # [rows, tokens]
@@ -109,11 +107,9 @@ class RetentionTrace:
             _, self.cue = torch.unique(x.flatten(1).round(decimals=4), dim=0, return_inverse=True)
         for name, g in (("m", m), ("s", s), ("lr", lr)):
             self.cur[name].append(g.mean().item())
-        batch = len(self.rows)
-        if batch % self.every == 0:
-            snap = self.snapshots.setdefault(batch, {"groups": int(self.cue.max()) + 1, "writes": []})
-            snap["writes"].append({name: [g[self.cue == c].mean(0).tolist() for c in range(snap["groups"])]
-                                   for name, g in (("m", m), ("s", s), ("lr", lr))})
+        snap = self.snapshots.setdefault(self.batch, {"groups": int(self.cue.max()) + 1, "writes": []})
+        snap["writes"].append({name: [g[self.cue == c].mean(0).tolist() for c in range(snap["groups"])]
+                               for name, g in (("m", m), ("s", s), ("lr", lr))})
 
     def _record_state(self, kept, after) -> None:
         # sep: distance between the two cues' memories, relative to the memory's size. Uniform decay leaves it
@@ -140,8 +136,7 @@ class RetentionTrace:
         if not self.queries:
             return
         if self.cue_kv is not None:
-            with torch.no_grad():
-                self._record_recall(mem, torch.cat(self.queries, dim=1))
+            self._record_recall(mem, torch.cat(self.queries, dim=1))
         self.queries = []
         self.chunk += 1
 
@@ -166,10 +161,8 @@ class RetentionTrace:
         read_sep = (by_cue(rn)[0] - by_cue(rn)[1]).pow(2).mean(-1).sqrt() / rn.pow(2).mean((0, 2)).sqrt()
         for name, value in {**store, "read_diff": read_diff.mean().item(), "read_sep": read_sep.mean().item()}.items():
             self.cur[name].append(value)
-        batch = len(self.rows)
-        if batch % self.every == 0:
-            self.snapshots.setdefault(batch, {"groups": 2, "writes": []}).setdefault("chunks", []).append(
-                {"store_diff": store["store_diff"], "read_diff": read_diff.tolist(), "read_sep": read_sep.tolist()})
+        self.snapshots.setdefault(self.batch, {"groups": 2, "writes": []}).setdefault("chunks", []).append(
+            {"store_diff": store["store_diff"], "read_diff": read_diff.tolist(), "read_sep": read_sep.tolist()})
 
     def save(self) -> None:
         os.makedirs(os.path.dirname(self.out), exist_ok=True)
@@ -177,7 +170,7 @@ class RetentionTrace:
             json.dump({"rows": self.rows, "snapshots": self.snapshots}, f)
 
 
-def show(path: str, every: int = 250) -> None:
+def show(path: str) -> None:
     import pandas as pd     # not a project dependency: uv run --with pandas ... --show
     data = json.load(open(path))
     pd.set_option("display.width", 250)
@@ -187,11 +180,12 @@ def show(path: str, every: int = 250) -> None:
             continue
         df = pd.DataFrame([r[name] for r in rows])
         df.columns = [f"{'w' if name in ('m', 's', 'lr', 'sep', 'new') else 'c'}{i}" for i in df.columns]
+        df.index = [r["batch"] for r in rows]
         df["loss"] = [r["loss"] for r in rows]
         if name == "m":     # how much of chunk 0's memory survives to the last write: product of the later m's
             df["survive"] = df[[c for c in df.columns if c.startswith("w") and c != "w0"]].prod(axis=1)
-        print(f"=== {name}: mean over rows, by write index (rolling {every})")
-        print(df.rolling(every, min_periods=1).mean().iloc[every - 1::every].to_string(float_format=lambda x: f"{x:.3g}"))
+        print(f"=== {name}: mean over rows, by write index")
+        print(df.to_string(float_format=lambda x: f"{x:.3g}"))
 
 
 def heatmap(paths: list[str], batch: int, out: str) -> None:
@@ -215,8 +209,7 @@ def heatmap(paths: list[str], batch: int, out: str) -> None:
         ax.set_yticks(range(4), ["m, cue A", "m, cue B", "s", "lr"], fontsize=8)
         ax.set_xticks([(i + 0.5) * tokens - 0.5 for i in range(len(writes))],
                       ["0 cue"] + [str(i) for i in range(1, len(writes))], fontsize=8)
-        rows = data["rows"]
-        end = sum(r["loss"] for r in rows[-100:]) / 100
+        end = data["rows"][-1]["loss"]
         ax.set_title(f"{os.path.basename(path)[:-5]}  ({'held' if end < 0.006 else 'not held'}, final loss {end:.4f})",
                      fontsize=9, loc="left")
         ax.tick_params(length=0, labelbottom=ax is axes[-1, 0])
@@ -263,7 +256,7 @@ def recall_heatmap(paths: list[str], batch: int, out: str) -> None:
         ax.set_yticks(range(3), ["stored at cue key", "read at model's queries", "read_sep (size)"], fontsize=8)
         ax.set_xticks([(a + b) / 2 - 0.5 for a, b in zip(edges, edges[1:])],
                       ["0 cue"] + [str(i) for i in range(1, len(chunks) - 1)] + [f"{len(chunks) - 1} junction"], fontsize=8)
-        end = sum(r["loss"] for r in data["rows"][-100:]) / 100
+        end = data["rows"][-1]["loss"]
         ax.set_title(f"{os.path.basename(path)[:-5]}  ({'held' if end < 0.006 else 'not held'}, final loss {end:.4f})",
                      fontsize=9, loc="left")
         ax.tick_params(length=0, labelbottom=ax is axes[-1, 0])
@@ -287,12 +280,12 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--arm", default="no_sg", choices=list(c50.ARMS))
     parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--batches", type=int, default=5000)
-    parser.add_argument("--every", type=int, default=250, help="batches between per-token, per-cue snapshots")
+    parser.add_argument("--batches", type=int, help="default: the arm's own")
+    parser.add_argument("--every", type=int, default=2500, help="batches between pauses")
     parser.add_argument("--show", help="print a saved trace instead of running")
     parser.add_argument("--heatmap", nargs="+", help="plot per-token gates of saved traces at --at instead of running")
     parser.add_argument("--kind", choices=["gates", "recall"], default="gates", help="what --heatmap plots")
-    parser.add_argument("--at", type=int, default=4750, help="snapshot batch for --heatmap")
+    parser.add_argument("--at", type=int, default=50000, help="snapshot batch for --heatmap")
     parser.add_argument("--out", default="results/retention_trace/gates.png")
     args = parser.parse_args()
     if args.show:
@@ -301,24 +294,13 @@ def main() -> None:
         return (heatmap if args.kind == "gates" else recall_heatmap)(args.heatmap, args.at, args.out)
 
     config = c50.make_config(c50.index_of(args.arm, args.seed))
-    config.trainer = dataclasses.replace(config.trainer, batches=args.batches, do_wandb=False)
+    config.trainer = dataclasses.replace(config.trainer, do_wandb=False, checkpoint_path=None,
+                                         batches=args.batches or config.trainer.batches)
     out = f"results/retention_trace/{config.trainer.run_name}.json"
-
-    get_trainer = type(config.trainer).get_trainer
-    traces = []
-
-    def get_trainer_with_trace(self, *a, **k):
-        trainer = get_trainer(self, *a, **k)
-        traces.append(RetentionTrace(trainer, out, args.every))
-        return trainer
-
-    type(config.trainer).get_trainer = get_trainer_with_trace
-    try:
-        train(config)
-    finally:
-        if traces:
-            traces[0].save()
-            print(f"Saved {len(traces[0].rows)} batches to {out}")
+    last = config.trainer.batches - 1
+    train(config, lambda trainer: trainer.extensions.insert(
+        0, PauseAt(trainer, lambda i: i % args.every == 0 or i == last, RetentionTrace(trainer, out))))
+    print(f"Saved {out}")
 
 
 if __name__ == "__main__":
