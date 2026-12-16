@@ -107,22 +107,26 @@ class Trainer:
         tqdm.write("Training...")
         with tqdm(range(start_batch, config.batches), unit="batch", initial=start_batch, total=config.batches) as pbar:
             for i in pbar:
+                # Step
                 loss = self.train_step(next(batches).to(config.device))
                 pbar.set_postfix(loss=f"{loss:.4f}")
                 log = {"train/loss": loss}
                 for extension in self.extensions:
                     log.update(extension.log_step())
 
+                # Eval
                 evaluating = i % config.eval_every == 0
-                saving = config.checkpoint_path is not None and (
-                    i % config.checkpoint_every == 0 or i == config.batches - 1)
                 if evaluating:
                     log.update(evaluate(self.model, eval_env, config.target_return, config.eval_eps))
                     pbar.write(f"Batch {i}: mean return = {log['eval/mean_return']:.2f}")
                 wandb.log(log, step=i)
+
+                # Checkpointing
+                saving = config.checkpoint_path is not None and i % config.checkpoint_every == 0
                 if saving:
                     assert config.checkpoint_path is not None
                     save_checkpoint(self._checkpoint(i), config.checkpoint_path, i)
+                
                 if evaluating or saving:
                     pbar.unpause()      # restart tqdm's timer, so the pause doesn't count towards the batch/s rate
 
